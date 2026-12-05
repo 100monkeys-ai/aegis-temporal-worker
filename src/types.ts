@@ -631,13 +631,15 @@ export interface RunRepositoryActionResponse {
 
 /**
  * gRPC request for RunHostAction (AEGIS ADR-157 D4): a workflow's
- * host_state_plan, host_state_apply, edge_fleet_invoke or http_check step,
+ * host_state_plan, host_state_apply, edge_fleet_invoke, edge_daemon_release or
+ * http_check step,
  * its rendered arguments as one JSON object.
  */
 export interface RunHostActionRequest {
   /** The workflow execution the step belongs to. */
   workflow_execution_id: string;
-  /** host_state_plan, host_state_apply, edge_fleet_invoke or http_check. */
+  /** A host action: host_state_plan, host_state_apply, edge_fleet_invoke,
+   * edge_daemon_release or http_check. */
   action: string;
   /** The state's rendered arguments, as a JSON object. */
   args_json: string;

@@ -25,6 +25,7 @@ const { activityMocks, terminalActivityMocks, executeAgentRpcMock } =
       terminalActivityMocks: {
         executeAgentActivity: vi.fn(),
         executeParallelAgentsActivity,
+        runHostActionActivity: vi.fn(),
       },
       executeAgentRpcMock: vi.fn(),
     };
@@ -4283,6 +4284,62 @@ describe("an Action state runs the workflow's own operation", () => {
     expect(activityMocks.executeSystemCommandActivity).not.toHaveBeenCalled();
   });
 
+  it("an edge_daemon_release state reaches RunHostAction with its rendered args, and the run's hosts are the output", async () => {
+    const hubRun = {
+      hosts: [{ node_id: "spoke-1", ok: true, report: { changed: 1 } }],
+      failed_hosts: 0,
+    };
+    terminalActivityMocks.runHostActionActivity.mockResolvedValue({
+      result_json: JSON.stringify(hubRun),
+      ok: true,
+    });
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          RELEASE: {
+            kind: "Action",
+            action: "edge_daemon_release",
+            args: {
+              target: '{"Selector":{"tags":[{"Has":"member"}]}}',
+              url: "https://releases.example/aegis-{{input.tag}}",
+              sha256: "{{input.sha256}}",
+            },
+            transitions: [],
+          },
+        },
+        "RELEASE",
+      ),
+    );
+
+    const result = await aegis_workflow({
+      workflow_id: "wf-1",
+      input: { tag: "v9", sha256: "ab".repeat(32) },
+      tenant_id: "tenant-a",
+    });
+
+    expect(result.error).toBeUndefined();
+    expect(terminalActivityMocks.runHostActionActivity).toHaveBeenCalledTimes(
+      1,
+    );
+    expect(terminalActivityMocks.runHostActionActivity).toHaveBeenCalledWith({
+      workflow_execution_id: "exec-123",
+      action: "edge_daemon_release",
+      args: {
+        target: '{"Selector":{"tags":[{"Has":"member"}]}}',
+        url: "https://releases.example/aegis-v9",
+        sha256: "ab".repeat(32),
+      },
+      tenant_id: "tenant-a",
+    });
+    expect(activityMocks.runRepositoryActionActivity).not.toHaveBeenCalled();
+    expect(activityMocks.executeSystemCommandActivity).not.toHaveBeenCalled();
+    expect(result.blackboard?.RELEASE).toEqual({
+      status: "success",
+      exit_code: 0,
+      output: { result: hubRun },
+    });
+  });
+
   it("an unknown action fails the state with a sentence naming the actions, and nothing runs", async () => {
     activityMocks.fetchWorkflowDefinition.mockResolvedValue(
       baseDefinition(
@@ -4303,7 +4360,7 @@ describe("an Action state runs the workflow's own operation", () => {
     expect(result.status).toBe("failed");
     expect(result.final_state).toBe("STEP");
     expect(result.error).toBe(
-      "unknown action 'repository_push'; the actions are update_blackboard, repository_diff, repository_commit, repository_land, tree_diff, tree_write, drift_report, tree_land, tree_cut, archive_render, archive_push, archive_deploy_wait, image_generate, host_state_plan, host_state_apply, edge_fleet_invoke, http_check, tool_call, provider_state_plan, provider_state_apply",
+      "unknown action 'repository_push'; the actions are update_blackboard, repository_diff, repository_commit, repository_land, tree_diff, tree_write, drift_report, tree_land, tree_cut, archive_render, archive_push, archive_deploy_wait, image_generate, host_state_plan, host_state_apply, edge_fleet_invoke, edge_daemon_release, http_check, tool_call, provider_state_plan, provider_state_apply",
     );
     expect(activityMocks.executeSystemCommandActivity).not.toHaveBeenCalled();
     expect(activityMocks.runRepositoryActionActivity).not.toHaveBeenCalled();
