@@ -553,7 +553,7 @@ async function runHostActionStep(
     ) {
       if (attempt >= HOST_ACTION_PLACEMENT_ATTEMPTS) {
         return failed(
-          `${action}: each of ${HOST_ACTION_PLACEMENT_ATTEMPTS} attempts was taken by a node on a host this step acts on, and no worker off its targets took it (ADR-157 D6): ${answer.sentence ?? ""}`,
+          `${action}: each of ${HOST_ACTION_PLACEMENT_ATTEMPTS} attempts was taken by a node on a host this step acts on, and no worker off its targets took it: ${answer.sentence ?? ""}`,
           hostActionResult(answer.result_json),
         );
       }

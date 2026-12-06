@@ -4387,7 +4387,7 @@ describe("an Action state runs the workflow's own operation", () => {
   };
 
   function placementRefused(host: string) {
-    const sentence = `host state temporal-worker-pod targets ${host}, the host of the node running this step; a step that rolls a host is never run from that host (ADR-157 D6)`;
+    const sentence = `host state temporal-worker-pod targets ${host}, the host of the node running this step; a step that rolls a host is never run from that host: run it from another member`;
     return {
       result_json: JSON.stringify({ placement_refused: { sentence } }),
       ok: false,
@@ -4467,7 +4467,7 @@ describe("an Action state runs the workflow's own operation", () => {
     );
     const outcome = String(result.blackboard?.outcome);
     expect(outcome).toContain("6 attempts");
-    expect(outcome).toContain("ADR-157 D6");
+    expect(outcome).toContain("no worker off its targets");
     expect(outcome).toContain("nuclear-vm-1");
   });
 
