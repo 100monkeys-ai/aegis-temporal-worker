@@ -543,15 +543,14 @@ async function runHostActionStep(
     error,
     output: { result, sentence: error },
   });
-  let answer: RunHostActionResponse = { result_json: "null", ok: false };
+  let answer: RunHostActionResponse;
   try {
-    for (let attempt = 1; ; attempt++) {
-      answer = await hostActionActivity(action)({ ...scope, action, args });
-      const placement = resultField(
-        hostActionResult(answer.result_json),
-        "placement_refused",
-      );
-      if (!placement) break;
+    answer = await hostActionActivity(action)({ ...scope, action, args });
+    for (
+      let attempt = 1;
+      resultField(hostActionResult(answer.result_json), "placement_refused");
+      attempt++
+    ) {
       if (attempt >= HOST_ACTION_PLACEMENT_ATTEMPTS) {
         return failed(
           `${action}: each of ${HOST_ACTION_PLACEMENT_ATTEMPTS} attempts was taken by a node on a host this step acts on, and no worker off its targets took it (ADR-157 D6): ${answer.sentence ?? ""}`,
@@ -559,6 +558,7 @@ async function runHostActionStep(
         );
       }
       await sleep(HOST_ACTION_PLACEMENT_BACKOFF_MS * attempt);
+      answer = await hostActionActivity(action)({ ...scope, action, args });
     }
     const pending = resultField(
       hostActionResult(answer.result_json),
