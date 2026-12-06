@@ -6,6 +6,7 @@ import {
   condition,
   workflowInfo,
   uuid4,
+  sleep,
 } from "@temporalio/workflow";
 import Handlebars from "handlebars";
 import type {
@@ -19,6 +20,7 @@ import type {
   RepositoryAction,
   RunRepositoryEntry,
   HumanSignal,
+  RunHostActionResponse,
 } from "../types.js";
 import * as activities from "../activities/index.js";
 
@@ -276,14 +278,63 @@ const HOST_ACTIONS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * The activity that runs a host action: an apply over several hosts, one at
- * a time, or a wait at the approval gate, may take hours, so its limit is
- * long. It has one attempt: a retry would ask for a second approval.
+ * The host actions whose approval the orchestrator answers at once (ADR-126
+ * D2), so the run waits for the person by its own activity and the action's
+ * limit is the action's alone. tool_call and the provider state actions
+ * still wait at the gate inside their call, so theirs covers the wait.
  */
-const { runHostActionActivity } = proxyActivities<typeof activities>({
-  startToCloseTimeout: "12 hours",
-  retry: { maximumAttempts: 1 },
-});
+const HOST_ACTIONS_GATED_APART: ReadonlySet<string> = new Set([
+  "host_state_plan",
+  "host_state_apply",
+  "edge_fleet_invoke",
+  "edge_daemon_release",
+  "http_check",
+]);
+
+/** Without a heartbeat for this long, a host action's worker is lost. */
+const HOST_ACTION_HEARTBEAT_TIMEOUT = "1 minute";
+
+/**
+ * The activity that runs a host action. An apply over several hosts, one at
+ * a time, may take a while, so its limit is two hours; an action that still
+ * waits at the gate inside its call keeps twelve. It heartbeats, so a worker
+ * replaced mid-step (its host rolled, ADR-157 D6) fails the step within a
+ * minute, with the reason. It has one attempt: a retry would apply twice or
+ * ask for a second approval.
+ */
+function hostActionActivity(action: string) {
+  return proxyActivities<typeof activities>({
+    startToCloseTimeout: HOST_ACTIONS_GATED_APART.has(action)
+      ? "2 hours"
+      : "12 hours",
+    heartbeatTimeout: HOST_ACTION_HEARTBEAT_TIMEOUT,
+    retry: { maximumAttempts: 1 },
+  }).runHostActionActivity;
+}
+
+/**
+ * The activity that waits for a gated host action's person (ADR-126 D4):
+ * beyond the gate's 72 hours, after which the request expires and the wait
+ * answers its refusal. It only reads the outcome, so a worker lost mid-wait
+ * is replaced by a retry that waits again.
+ */
+function hostActionApprovalActivity() {
+  return proxyActivities<typeof activities>({
+    startToCloseTimeout: "73 hours",
+    heartbeatTimeout: HOST_ACTION_HEARTBEAT_TIMEOUT,
+    retry: { maximumAttempts: 10 },
+  }).awaitHostActionApprovalActivity;
+}
+
+/**
+ * How often a step refused for placement (ADR-157 D6: it would act on the
+ * host of the node that took it) is placed again, each attempt taken by
+ * whichever worker polls next, before the state fails with the reason.
+ */
+const HOST_ACTION_PLACEMENT_ATTEMPTS = 6;
+
+/** The wait before a step refused for placement is placed again, per attempt. */
+const HOST_ACTION_PLACEMENT_BACKOFF_MS = 5_000;
 
 /**
  * The workflow's own operations, in the order a refusal names them: an
@@ -437,12 +488,43 @@ async function runImageGenerateStep(
   return { status: "success", exit_code: 0, output };
 }
 
+/** A host action's answer, its result read as JSON where it is JSON. */
+function hostActionResult(resultJson: string): unknown {
+  try {
+    return JSON.parse(resultJson);
+  } catch {
+    return resultJson;
+  }
+}
+
+/** A field of a host action's JSON result, if the result is an object. */
+function resultField(result: unknown, key: string): unknown {
+  return result && typeof result === "object"
+    ? (result as Record<string, unknown>)[key]
+    : undefined;
+}
+
+/**
+ * The sentence of a host action whose activity failed rather than answered.
+ * A heartbeat timeout means its worker was lost mid-step, most often because
+ * the step rolled the worker's own host or node.
+ */
+function hostActionFailure(action: string, error: unknown): string {
+  const causes = failureWithCauses(error);
+  if (/heartbeat/i.test(causes)) {
+    return `${action}: the worker running it stopped heartbeating, so its node or host was replaced mid-step; the step failed at once instead of waiting out its limit, and what it changed on the hosts is unknown until a plan reports it (${causes})`;
+  }
+  return `${action}: ${causes}`;
+}
+
 /**
  * Runs a host action (AEGIS ADR-157 D4) through the orchestrator's
- * RunHostAction. The action's result is the state's output; a refusal, or a
- * result that did not do what it was asked (a failed host, an unhealthy
- * check), fails the state with the orchestrator's sentence, so its
- * on_failure transition takes it.
+ * RunHostAction. A step the orchestrator refuses for placement (D6) is
+ * placed again; a gated step's approval is waited for by its own activity
+ * (ADR-126). The action's result is the state's output; a refusal, a result
+ * that did not do what it was asked (a failed host, an unhealthy check), or
+ * a lost worker fails the state with its sentence, so its on_failure
+ * transition takes it.
  */
 async function runHostActionStep(
   action: string,
@@ -451,26 +533,50 @@ async function runHostActionStep(
   blackboard: Blackboard,
 ): Promise<any> {
   const tenantId = (blackboard.tenant_id as string | undefined) || undefined;
-  const answer = await runHostActionActivity({
+  const scope = {
     workflow_execution_id: executionId,
-    action,
-    args,
     ...(tenantId ? { tenant_id: tenantId } : {}),
+  };
+  const failed = (error: string, result?: unknown) => ({
+    status: "failed",
+    exit_code: 1,
+    error,
+    output: { result, sentence: error },
   });
-  let result: unknown;
+  let answer: RunHostActionResponse;
   try {
-    result = JSON.parse(answer.result_json);
-  } catch {
-    result = answer.result_json;
+    answer = await hostActionActivity(action)({ ...scope, action, args });
+    for (
+      let attempt = 1;
+      resultField(hostActionResult(answer.result_json), "placement_refused");
+      attempt++
+    ) {
+      if (attempt >= HOST_ACTION_PLACEMENT_ATTEMPTS) {
+        return failed(
+          `${action}: each of ${HOST_ACTION_PLACEMENT_ATTEMPTS} attempts was taken by a node on a host this step acts on, and no worker off its targets took it: ${answer.sentence ?? ""}`,
+          hostActionResult(answer.result_json),
+        );
+      }
+      await sleep(HOST_ACTION_PLACEMENT_BACKOFF_MS * attempt);
+      answer = await hostActionActivity(action)({ ...scope, action, args });
+    }
+    const pending = resultField(
+      hostActionResult(answer.result_json),
+      "approval_pending",
+    );
+    const approvalId = resultField(pending, "approval_id");
+    if (typeof approvalId === "string" && approvalId !== "") {
+      answer = await hostActionApprovalActivity()({
+        ...scope,
+        approval_id: approvalId,
+      });
+    }
+  } catch (error) {
+    return failed(hostActionFailure(action, error));
   }
+  const result = hostActionResult(answer.result_json);
   if (answer.sentence || !answer.ok) {
-    const error = answer.sentence ?? `${action} did not succeed`;
-    return {
-      status: "failed",
-      exit_code: 1,
-      error,
-      output: { result, sentence: error },
-    };
+    return failed(answer.sentence ?? `${action} did not succeed`, result);
   }
   return { status: "success", exit_code: 0, output: { result } };
 }
