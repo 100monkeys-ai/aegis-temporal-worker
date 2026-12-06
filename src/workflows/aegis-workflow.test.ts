@@ -21,6 +21,8 @@ const { activityMocks, terminalActivityMocks, executeAgentRpcMock } =
         runImageGenerateActivity: vi.fn(),
         createEphemeralWorkspaceActivity: vi.fn(),
         destroyWorkspaceVolumeActivity: vi.fn(),
+        // A gated host action's approval wait: polling only, so retried.
+        awaitHostActionApprovalActivity: vi.fn(),
       },
       terminalActivityMocks: {
         executeAgentActivity: vi.fn(),
@@ -30,6 +32,11 @@ const { activityMocks, terminalActivityMocks, executeAgentRpcMock } =
       executeAgentRpcMock: vi.fn(),
     };
   });
+
+/** The workflow's durable timer; it resolves at once in these tests. */
+const { sleepMock } = vi.hoisted(() => ({
+  sleepMock: vi.fn(async (_ms: number | string) => {}),
+}));
 
 /** The agent's run limit as the workflow reads it; 1,800 s unless a test says otherwise. */
 const { agentRunLimitSecondsMock } = vi.hoisted(() => ({
@@ -75,6 +82,7 @@ vi.mock("@temporalio/workflow", () => ({
   defineSignal: vi.fn(() => Symbol("humanInput")),
   condition: vi.fn(async (predicate: () => boolean) => predicate()),
   workflowInfo: vi.fn(() => ({ workflowId: "exec-123" })),
+  sleep: sleepMock,
   log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
 
@@ -4338,6 +4346,197 @@ describe("an Action state runs the workflow's own operation", () => {
       exit_code: 0,
       output: { result: hubRun },
     });
+  });
+
+  /** A one-state run of a host_state_apply named APPLY, failing to REFUSED. */
+  function applyDefinition() {
+    return baseDefinition(
+      {
+        APPLY: {
+          kind: "Action",
+          action: "host_state_apply",
+          args: {
+            name: "temporal-worker-pod",
+            vars: '{"image_tag": "{{input.image_tag}}"}',
+          },
+          transitions: [
+            { condition: "on_success", target: "COMPLETE" },
+            { condition: "on_failure", target: "REFUSED" },
+          ],
+        },
+        COMPLETE: {
+          kind: "Action",
+          action: "update_blackboard",
+          args: { outcome: "applied" },
+          transitions: [],
+        },
+        REFUSED: {
+          kind: "Action",
+          action: "update_blackboard",
+          args: { outcome: "{{{APPLY.output.sentence}}}" },
+          transitions: [],
+        },
+      },
+      "APPLY",
+    );
+  }
+
+  const applied = {
+    result_json: JSON.stringify({ name: "temporal-worker-pod", failed_hosts: 0 }),
+    ok: true,
+  };
+
+  function placementRefused(host: string) {
+    const sentence = `host state temporal-worker-pod targets ${host}, the host of the node running this step; a step that rolls a host is never run from that host (ADR-157 D6)`;
+    return {
+      result_json: JSON.stringify({ placement_refused: { sentence } }),
+      ok: false,
+      sentence,
+    };
+  }
+
+  it("a host action's activity heartbeats, has its own limit apart from any approval wait, and is tried once", async () => {
+    terminalActivityMocks.runHostActionActivity.mockResolvedValue(applied);
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(applyDefinition());
+    vi.mocked(proxyActivities).mockClear();
+
+    await aegis_workflow({
+      workflow_id: "wf-1",
+      input: { image_tag: "sha-535a555" },
+      tenant_id: "tenant-a",
+    });
+
+    expect(proxyActivities).toHaveBeenCalledWith({
+      startToCloseTimeout: "2 hours",
+      heartbeatTimeout: "1 minute",
+      retry: { maximumAttempts: 1 },
+    });
+  });
+
+  it("a host action refused for placement is placed again, and the next attempt's answer is the state's (ADR-157 D6)", async () => {
+    terminalActivityMocks.runHostActionActivity
+      .mockResolvedValueOnce(placementRefused("nuclear-vm-1"))
+      .mockResolvedValueOnce(applied);
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(applyDefinition());
+    sleepMock.mockClear();
+
+    const result = await aegis_workflow({
+      workflow_id: "wf-1",
+      input: { image_tag: "sha-535a555" },
+      tenant_id: "tenant-a",
+    });
+
+    expect(result.final_state).toBe("COMPLETE");
+    expect(terminalActivityMocks.runHostActionActivity).toHaveBeenCalledTimes(
+      2,
+    );
+    for (const call of terminalActivityMocks.runHostActionActivity.mock.calls) {
+      expect(call[0]).toEqual({
+        workflow_execution_id: "exec-123",
+        action: "host_state_apply",
+        args: {
+          name: "temporal-worker-pod",
+          vars: '{"image_tag": "sha-535a555"}',
+        },
+        tenant_id: "tenant-a",
+      });
+    }
+    expect(sleepMock).toHaveBeenCalledTimes(1);
+    expect(result.blackboard?.APPLY).toEqual({
+      status: "success",
+      exit_code: 0,
+      output: { result: { name: "temporal-worker-pod", failed_hosts: 0 } },
+    });
+  });
+
+  it("a host action refused for placement on every attempt fails its state with the D6 reason", async () => {
+    terminalActivityMocks.runHostActionActivity.mockResolvedValue(
+      placementRefused("nuclear-vm-1"),
+    );
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(applyDefinition());
+
+    const result = await aegis_workflow({
+      workflow_id: "wf-1",
+      input: { image_tag: "sha-535a555" },
+      tenant_id: "tenant-a",
+    });
+
+    expect(result.final_state).toBe("REFUSED");
+    expect(terminalActivityMocks.runHostActionActivity).toHaveBeenCalledTimes(
+      6,
+    );
+    const outcome = String(result.blackboard?.outcome);
+    expect(outcome).toContain("6 attempts");
+    expect(outcome).toContain("ADR-157 D6");
+    expect(outcome).toContain("nuclear-vm-1");
+  });
+
+  it("a gated host action's approval is waited for by its own activity, and the outcome is the state's", async () => {
+    terminalActivityMocks.runHostActionActivity.mockResolvedValue({
+      result_json: JSON.stringify({
+        approval_pending: {
+          approval_id: "6392b8fc-e7e8-43e8-acb7-f11f60659cf0",
+          tool: "aegis.host_state.apply",
+        },
+      }),
+      ok: false,
+      sentence: "aegis.host_state.apply waits for the run's person",
+    });
+    activityMocks.awaitHostActionApprovalActivity.mockResolvedValue(applied);
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(applyDefinition());
+    vi.mocked(proxyActivities).mockClear();
+
+    const result = await aegis_workflow({
+      workflow_id: "wf-1",
+      input: { image_tag: "sha-535a555" },
+      tenant_id: "tenant-a",
+    });
+
+    expect(result.final_state).toBe("COMPLETE");
+    expect(terminalActivityMocks.runHostActionActivity).toHaveBeenCalledTimes(
+      1,
+    );
+    expect(activityMocks.awaitHostActionApprovalActivity).toHaveBeenCalledWith(
+      {
+        workflow_execution_id: "exec-123",
+        approval_id: "6392b8fc-e7e8-43e8-acb7-f11f60659cf0",
+        tenant_id: "tenant-a",
+      },
+    );
+    // The wait has its own limit, beyond the gate's 72 hours, and heartbeats,
+    // so a replaced worker's wait resumes on another worker.
+    expect(proxyActivities).toHaveBeenCalledWith({
+      startToCloseTimeout: "73 hours",
+      heartbeatTimeout: "1 minute",
+      retry: { maximumAttempts: 10 },
+    });
+    expect(result.blackboard?.APPLY).toEqual({
+      status: "success",
+      exit_code: 0,
+      output: { result: { name: "temporal-worker-pod", failed_hosts: 0 } },
+    });
+  });
+
+  it("a host action whose worker stopped heartbeating fails its state at once with the reason, and on_failure takes it", async () => {
+    const lost = Object.assign(new Error("Activity task failed"), {
+      cause: Object.assign(new Error("activity Heartbeat timeout"), {
+        name: "TimeoutFailure",
+      }),
+    });
+    terminalActivityMocks.runHostActionActivity.mockRejectedValue(lost);
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(applyDefinition());
+
+    const result = await aegis_workflow({
+      workflow_id: "wf-1",
+      input: { image_tag: "sha-535a555" },
+      tenant_id: "tenant-a",
+    });
+
+    expect(result.error).toBeUndefined();
+    expect(result.final_state).toBe("REFUSED");
+    const outcome = String(result.blackboard?.outcome);
+    expect(outcome).toContain("stopped heartbeating");
+    expect(outcome).toContain("activity Heartbeat timeout");
   });
 
   it("an unknown action fails the state with a sentence naming the actions, and nothing runs", async () => {
