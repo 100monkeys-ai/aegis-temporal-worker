@@ -754,12 +754,20 @@ export async function runRepositoryActionActivity(params: {
   };
 }
 
+/** How often a host action's activity heartbeats while the orchestrator runs it. */
+export const HOST_ACTION_HEARTBEAT_INTERVAL_MS = 10_000;
+
+/** How often a gated host action's approval wait reads its outcome. */
+export const HOST_ACTION_APPROVAL_POLL_MS = 15_000;
+
 /**
  * Run a workflow's host action (AEGIS ADR-157 D4) through RunHostAction:
- * host_state_plan, host_state_apply, edge_fleet_invoke, edge_daemon_release
- * or http_check, its
- * rendered arguments sent as one JSON object. A refusal is answered, not
- * thrown, and the workflow fails the state with the orchestrator's sentence.
+ * host_state_plan, host_state_apply, edge_fleet_invoke, edge_daemon_release,
+ * http_check, tool_call or a provider state, its rendered arguments sent as
+ * one JSON object. A refusal is answered, not thrown, and the workflow fails
+ * the state with the orchestrator's sentence. The activity heartbeats while
+ * the call is open, so a worker replaced mid-step (its host rolled, ADR-157
+ * D6) fails the step within its heartbeat timeout rather than at its limit.
  */
 export async function runHostActionActivity(params: {
   workflow_execution_id: string;
@@ -774,19 +782,68 @@ export async function runHostActionActivity(params: {
     },
     "Executing host action activity",
   );
-  const response = await aegisRuntimeClient.runHostAction(
-    {
+  const activity = currentActivityContext();
+  const heartbeats = activity
+    ? setInterval(() => activity.heartbeat(), HOST_ACTION_HEARTBEAT_INTERVAL_MS)
+    : undefined;
+  try {
+    const response = await aegisRuntimeClient.runHostAction(
+      {
+        workflow_execution_id: params.workflow_execution_id,
+        action: params.action,
+        args_json: JSON.stringify(params.args),
+      },
+      params.tenant_id || undefined,
+    );
+    return {
+      result_json: response.result_json || "null",
+      ok: Boolean(response.ok),
+      sentence: response.sentence || undefined,
+    };
+  } finally {
+    if (heartbeats) clearInterval(heartbeats);
+  }
+}
+
+/** Whether a host action's answer says its approval is not yet settled. */
+function awaitingApproval(answer: RunHostActionResponse): boolean {
+  try {
+    const result = JSON.parse(answer.result_json) as Record<string, unknown>;
+    return Boolean(
+      result && (result.approval_pending || result.approval_running),
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Wait for a gated host action's approval (ADR-126 D2, D4): read its
+ * outcome by the orchestrator's `host_action_outcome` every
+ * HOST_ACTION_APPROVAL_POLL_MS, heartbeating, until its person answered and
+ * the call ran, or the request was denied or expired. The wait only reads,
+ * so a retry on another worker waits again; it is the workflow's wait, apart
+ * from the action's own limit.
+ */
+export async function awaitHostActionApprovalActivity(params: {
+  workflow_execution_id: string;
+  approval_id: string;
+  tenant_id?: string;
+}): Promise<RunHostActionResponse> {
+  const activity = currentActivityContext();
+  for (;;) {
+    const answer = await runHostActionActivity({
       workflow_execution_id: params.workflow_execution_id,
-      action: params.action,
-      args_json: JSON.stringify(params.args),
-    },
-    params.tenant_id || undefined,
-  );
-  return {
-    result_json: response.result_json || "null",
-    ok: Boolean(response.ok),
-    sentence: response.sentence || undefined,
-  };
+      action: "host_action_outcome",
+      args: { approval_id: params.approval_id },
+      ...(params.tenant_id ? { tenant_id: params.tenant_id } : {}),
+    });
+    if (!awaitingApproval(answer)) return answer;
+    activity?.heartbeat();
+    await new Promise((resolve) =>
+      setTimeout(resolve, HOST_ACTION_APPROVAL_POLL_MS),
+    );
+  }
 }
 
 /**
