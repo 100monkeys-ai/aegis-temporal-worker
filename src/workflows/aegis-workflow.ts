@@ -259,8 +259,9 @@ const IMAGE_ACTION = "image_generate";
 /**
  * The host actions (AEGIS ADR-157 D4, D10, D11): host state and edge fleet
  * steps, an edge daemon release through hubs, a rollout's health check, and
- * tool_call (a remote server's tool, such as cloudflare.execute), run by the
- * orchestrator's RunHostAction under the run's own authority.
+ * tool_call (a remote server's tool, such as cloudflare.execute), and
+ * agent_create (an agent manifest registered as the run's person), run by
+ * the orchestrator's RunHostAction under the run's own authority.
  * host_state_apply, edge_fleet_invoke, edge_daemon_release and a gated
  * tool_call wait at the approval gate as the run's person, or run at once
  * on that person's standing "always allow".
@@ -274,13 +275,15 @@ const HOST_ACTIONS: ReadonlySet<string> = new Set([
   "tool_call",
   "provider_state_plan",
   "provider_state_apply",
+  "agent_create",
 ]);
 
 /**
  * The host actions whose approval the orchestrator answers at once (ADR-126
  * D2), so the run waits for the person by its own activity and the action's
- * limit is the action's alone. tool_call and the provider state actions
- * still wait at the gate inside their call, so theirs covers the wait.
+ * limit is the action's alone. tool_call, the provider state actions and
+ * agent_create still wait at the gate inside their call, so theirs covers
+ * the wait.
  */
 const HOST_ACTIONS_GATED_APART: ReadonlySet<string> = new Set([
   "host_state_plan",
@@ -369,6 +372,7 @@ const ACTIONS = [
   "tool_call",
   "provider_state_plan",
   "provider_state_apply",
+  "agent_create",
 ] as const;
 
 /**

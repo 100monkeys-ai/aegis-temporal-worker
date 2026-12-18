@@ -726,8 +726,8 @@ export const HOST_ACTION_APPROVAL_POLL_MS = 15_000;
 /**
  * Run a workflow's host action (AEGIS ADR-157 D4) through RunHostAction:
  * host_state_plan, host_state_apply, edge_fleet_invoke, edge_daemon_release,
- * http_check, tool_call or a provider state, its rendered arguments sent as
- * one JSON object. A refusal is answered, not thrown, and the workflow fails
+ * http_check, tool_call, a provider state or agent_create, its rendered
+ * arguments sent as one JSON object. A refusal is answered, not thrown, and the workflow fails
  * the state with the orchestrator's sentence. The activity heartbeats while
  * the call is open, so a worker replaced mid-step (its host rolled, ADR-157
  * D6) fails the step within its heartbeat timeout rather than at its limit.

@@ -4358,6 +4358,58 @@ describe("an Action state runs the workflow's own operation", () => {
     });
   });
 
+  it("an agent_create state reaches RunHostAction with its rendered manifest, and the registered agent is the output", async () => {
+    const registered = {
+      tool: "aegis.agent.create",
+      validated: true,
+      deployed: true,
+      name: "example-skill",
+      version: "1.0.0",
+    };
+    terminalActivityMocks.runHostActionActivity.mockResolvedValue({
+      result_json: JSON.stringify(registered),
+      ok: true,
+    });
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          REGISTER: {
+            kind: "Action",
+            action: "agent_create",
+            args: { manifest: "{{{input.manifest}}}" },
+            transitions: [],
+          },
+        },
+        "REGISTER",
+      ),
+    );
+    const manifest =
+      "apiVersion: 100monkeys.ai/v1\nkind: Agent\nmetadata:\n  name: example-skill\n";
+
+    const result = await aegis_workflow({
+      workflow_id: "wf-1",
+      input: { manifest },
+      tenant_id: "tenant-a",
+    });
+
+    expect(result.error).toBeUndefined();
+    expect(terminalActivityMocks.runHostActionActivity).toHaveBeenCalledTimes(
+      1,
+    );
+    expect(terminalActivityMocks.runHostActionActivity).toHaveBeenCalledWith({
+      workflow_execution_id: "exec-123",
+      action: "agent_create",
+      args: { manifest },
+      tenant_id: "tenant-a",
+    });
+    expect(activityMocks.runRepositoryActionActivity).not.toHaveBeenCalled();
+    expect(result.blackboard?.REGISTER).toEqual({
+      status: "success",
+      exit_code: 0,
+      output: { result: registered },
+    });
+  });
+
   /** A one-state run of a host_state_apply named APPLY, failing to REFUSED. */
   function applyDefinition() {
     return baseDefinition(
@@ -4570,7 +4622,7 @@ describe("an Action state runs the workflow's own operation", () => {
     expect(result.status).toBe("failed");
     expect(result.final_state).toBe("STEP");
     expect(result.error).toBe(
-      "unknown action 'repository_push'; the actions are update_blackboard, repository_diff, repository_commit, repository_land, tree_diff, tree_write, drift_report, tree_land, tree_cut, archive_render, archive_push, archive_deploy_wait, image_generate, host_state_plan, host_state_apply, edge_fleet_invoke, edge_daemon_release, http_check, tool_call, provider_state_plan, provider_state_apply",
+      "unknown action 'repository_push'; the actions are update_blackboard, repository_diff, repository_commit, repository_land, tree_diff, tree_write, drift_report, tree_land, tree_cut, archive_render, archive_push, archive_deploy_wait, image_generate, host_state_plan, host_state_apply, edge_fleet_invoke, edge_daemon_release, http_check, tool_call, provider_state_plan, provider_state_apply, agent_create",
     );
     expect(activityMocks.runRepositoryActionActivity).not.toHaveBeenCalled();
     expect(activityMocks.runImageGenerateActivity).not.toHaveBeenCalled();
