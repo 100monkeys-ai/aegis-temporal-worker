@@ -23,6 +23,14 @@ export interface PublishEventParams {
 }
 
 /**
+ * How long one publish waits for the orchestrator to answer before it gives
+ * up and throws, so Temporal retries it: well under the activity's
+ * start-to-close (about ten minutes). Run f6e31891's publish waited all ten
+ * on a POST nothing answered (2026-12-13).
+ */
+export const PUBLISH_EVENT_TIMEOUT_MS = 30_000;
+
+/**
  * Publish a workflow event to the AEGIS Rust orchestrator backend.
  * Uses native fetch to send HTTP POST request to /v1/temporal-events.
  */
@@ -44,6 +52,16 @@ export async function publishEventActivity(
     timestamp: params.timestamp || new Date().toISOString(),
   };
 
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () =>
+      controller.abort(
+        new Error(
+          `Orchestrator did not answer within ${PUBLISH_EVENT_TIMEOUT_MS} ms`,
+        ),
+      ),
+    PUBLISH_EVENT_TIMEOUT_MS,
+  );
   try {
     const token = await getServiceToken();
     const response = await fetch(endpoint, {
@@ -53,21 +71,27 @@ export async function publishEventActivity(
         ...bearerHeaders(token),
       },
       body: JSON.stringify(payload),
+      signal: controller.signal,
     });
 
     if (!response.ok) {
       const errorText = await response.text();
       throw new Error(`Orchestrator returned ${response.status}: ${errorText}`);
     }
-  } catch (error) {
+  } catch (caught) {
+    // An abort rejects with the signal's reason, the timeout's error.
+    const error = controller.signal.aborted ? controller.signal.reason : caught;
     logger.error(
       {
         error,
         event_type: params.event_type,
         execution_id: params.execution_id,
+        timeout_ms: PUBLISH_EVENT_TIMEOUT_MS,
       },
       "Failed to publish event to orchestrator",
     );
     throw error;
+  } finally {
+    clearTimeout(timer);
   }
 }
