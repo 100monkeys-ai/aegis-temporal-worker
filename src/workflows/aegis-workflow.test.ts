@@ -1132,6 +1132,7 @@ describe("output handler execution ID regression", () => {
 
     expect(activityMocks.executeOutputHandlerActivity).toHaveBeenCalledTimes(1);
     const call = activityMocks.executeOutputHandlerActivity.mock.calls[0][0];
+    expect(call.workflowExecutionId).toBe("exec-123");
     expect(call.executionId).toBe(agentExecId);
   });
 
@@ -1166,6 +1167,7 @@ describe("output handler execution ID regression", () => {
 
     expect(activityMocks.executeOutputHandlerActivity).toHaveBeenCalledTimes(1);
     const call = activityMocks.executeOutputHandlerActivity.mock.calls[0][0];
+    expect(call.workflowExecutionId).toBe("exec-123");
     expect(call.executionId).toBe("");
   });
 
@@ -1198,6 +1200,7 @@ describe("output handler execution ID regression", () => {
 
     expect(activityMocks.executeOutputHandlerActivity).toHaveBeenCalledTimes(1);
     const call = activityMocks.executeOutputHandlerActivity.mock.calls[0][0];
+    expect(call.workflowExecutionId).toBe("exec-123");
     expect(call.executionId).toBe("");
   });
 });
@@ -2299,6 +2302,24 @@ describe("score transitions read the score a state carries", () => {
 
     expect(result.status).toBe("completed");
     expect(result.final_state).toBe("DONE");
+  });
+
+  it("runs a ParallelAgents panel as part of its workflow execution", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(panelDefinition());
+    activityMocks.executeParallelAgentsActivity.mockResolvedValue({
+      consensus: {
+        score: 0.94,
+        confidence: 0.97,
+        strategy: "weighted_average",
+      },
+    });
+
+    await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(
+      activityMocks.executeParallelAgentsActivity.mock.calls[0][0]
+        .workflowExecutionId,
+    ).toBe("exec-123");
   });
 
   it("routes a ParallelAgents state whose consensus score is 0.5 by score_below to FAILED", async () => {

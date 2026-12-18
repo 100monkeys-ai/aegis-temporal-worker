@@ -39,6 +39,8 @@ vi.mock("../auth/token-manager.js", () => ({
   getServiceToken: vi.fn().mockResolvedValue("test-token"),
 }));
 
+const validateWithJudgesMock = vi.hoisted(() => vi.fn());
+
 vi.mock("../grpc/client.js", () => ({
   cancelAgentExecution: cancelMock,
   aegisRuntimeClient: {
@@ -48,7 +50,7 @@ vi.mock("../grpc/client.js", () => ({
     runImageGenerate: runImageGenerateMock,
     runHostAction: runHostActionMock,
     executeSystemCommand: vi.fn(),
-    validateWithJudges: vi.fn(),
+    validateWithJudges: validateWithJudgesMock,
     storeTrajectoryPattern: vi.fn(),
   },
 }));
@@ -540,6 +542,39 @@ describe("a ParallelAgents panel runs each agent to its own limit, heartbeating"
       },
     ];
   }
+
+  it("parallel agents pass the workflow execution id on every agent run and to the judges", async () => {
+    // Security audit 015 B and C: without it each agent is a root run with no
+    // person, and the judges' parent is a random id.
+    executeAgentMock
+      .mockResolvedValueOnce(completed(1.0))
+      .mockResolvedValueOnce(completed(0.99));
+    validateWithJudgesMock.mockResolvedValueOnce({
+      score: 0.9,
+      confidence: 0.9,
+      binary_valid: true,
+      reasoning: "",
+      individual_results: [],
+    });
+
+    await executeParallelAgentsActivity({
+      agents: [
+        { agent: AGENT_A, input: "{}", weight: 1.0, timeoutSeconds: 900 },
+        { agent: AGENT_B, input: "{}", weight: 1.0, timeoutSeconds: 900 },
+      ],
+      judges: [{ agent_id: AGENT_A }],
+      consensus: { strategy: "weighted_average", threshold: 0.8 },
+      workflowExecutionId: "wf-exec-015",
+    });
+
+    expect(
+      executeAgentMock.mock.calls.map((call) => call[0].workflow_execution_id),
+    ).toEqual(["wf-exec-015", "wf-exec-015"]);
+    expect(validateWithJudgesMock).toHaveBeenCalledOnce();
+    expect(
+      JSON.parse(validateWithJudgesMock.mock.calls[0][0].context_json),
+    ).toMatchObject({ execution_id: "wf-exec-015" });
+  });
 
   it("asks the orchestrator to run each agent with its own timeout_seconds", async () => {
     executeAgentMock
@@ -1475,13 +1510,18 @@ describe("a host action heartbeats while it runs, and a gated one's approval is 
       const heartbeat = inActivity();
       const pending = {
         result_json: JSON.stringify({
-          approval_pending: { approval_id: "a-1", tool: "aegis.host_state.apply" },
+          approval_pending: {
+            approval_id: "a-1",
+            tool: "aegis.host_state.apply",
+          },
         }),
         ok: false,
         sentence: "waits",
       };
       const running = {
-        result_json: JSON.stringify({ approval_running: { approval_id: "a-1" } }),
+        result_json: JSON.stringify({
+          approval_running: { approval_id: "a-1" },
+        }),
         ok: false,
         sentence: "running",
       };

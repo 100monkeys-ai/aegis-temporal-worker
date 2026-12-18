@@ -2,7 +2,11 @@ import { logger } from "../logger.js";
 import { aegisRuntimeClient } from "../grpc/client.js";
 
 export interface OutputHandlerActivityInput {
+  /** The agent execution the handler follows; empty for a state with none
+   *  (ParallelAgents, ContainerRun). */
   executionId: string;
+  /** The workflow execution the handler belongs to (security audit 015 D). */
+  workflowExecutionId: string;
   tenantId: string;
   finalOutput: string;
   handlerConfigJson: string;
@@ -28,6 +32,7 @@ export async function executeOutputHandlerActivity(
 
   const response = await aegisRuntimeClient.invokeOutputHandler({
     execution_id: input.executionId,
+    workflow_execution_id: input.workflowExecutionId,
     tenant_id: input.tenantId,
     final_output: input.finalOutput,
     handler_config_json: input.handlerConfigJson,

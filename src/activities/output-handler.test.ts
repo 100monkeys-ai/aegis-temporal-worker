@@ -55,6 +55,26 @@ describe("executeOutputHandlerActivity", () => {
     });
   });
 
+  it("names the workflow execution the handler belongs to", async () => {
+    // Security audit 015 D: a ParallelAgents or ContainerRun state has no
+    // agent execution, so the handler is attributed through its workflow.
+    invokeOutputHandlerMock.mockResolvedValue({ success: true, result: "ok" });
+
+    await executeOutputHandlerActivity({
+      executionId: "",
+      workflowExecutionId: "wf-exec-015",
+      tenantId: "tenant-abc",
+      finalOutput: "{}",
+      handlerConfigJson: JSON.stringify({ type: "agent" }),
+      intent: "",
+    });
+
+    expect(invokeOutputHandlerMock.mock.calls[0][0]).toMatchObject({
+      execution_id: "",
+      workflow_execution_id: "wf-exec-015",
+    });
+  });
+
   it("throws when the gRPC response indicates failure", async () => {
     invokeOutputHandlerMock.mockResolvedValue({
       success: false,

@@ -1114,6 +1114,9 @@ export async function executeParallelAgentsActivity(params: {
   };
   securityContextName?: string;
   tenantId?: string;
+  /** The workflow execution the panel belongs to: each agent run and judge
+   *  acts as part of it (security audit 015 B and C). */
+  workflowExecutionId: string;
 }): Promise<any> {
   logger.info(
     { agent_count: params.agents.length },
@@ -1140,6 +1143,7 @@ export async function executeParallelAgentsActivity(params: {
           timeout_seconds: agentConfig.timeoutSeconds,
           security_context_name: params.securityContextName,
           tenant_id: params.tenantId,
+          workflow_execution_id: params.workflowExecutionId,
         });
 
         // Extract output
@@ -1181,6 +1185,9 @@ export async function executeParallelAgentsActivity(params: {
         strategy: params.consensus.strategy,
         threshold: params.consensus.threshold,
       },
+      context_json: JSON.stringify({
+        execution_id: params.workflowExecutionId,
+      }),
       security_context_name: params.securityContextName,
     });
 

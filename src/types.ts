@@ -874,6 +874,9 @@ export interface InvokeOutputHandlerRequest {
   handler_config_json: string;
   /** Natural-language intent context from the workflow. */
   intent?: string;
+  /** The workflow execution the handler belongs to, for a state with no
+   *  agent execution of its own (proto field 6). */
+  workflow_execution_id?: string;
 }
 
 /**
