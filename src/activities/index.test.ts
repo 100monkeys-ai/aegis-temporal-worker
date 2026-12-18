@@ -528,6 +528,7 @@ describe("a ParallelAgents panel runs each agent to its own limit, heartbeating"
 
   beforeEach(() => {
     executeAgentMock.mockReset();
+    validateWithJudgesMock.mockReset();
     activityContext.current = undefined;
   });
 
@@ -574,6 +575,33 @@ describe("a ParallelAgents panel runs each agent to its own limit, heartbeating"
     expect(
       JSON.parse(validateWithJudgesMock.mock.calls[0][0].context_json),
     ).toMatchObject({ execution_id: "wf-exec-015" });
+  });
+
+  it("asks for the panel's verdict in the run's tenant", async () => {
+    executeAgentMock
+      .mockResolvedValueOnce(completed(1.0))
+      .mockResolvedValueOnce(completed(0.99));
+    validateWithJudgesMock.mockResolvedValueOnce({
+      score: 0.9,
+      confidence: 0.9,
+      binary_valid: true,
+      reasoning: "",
+      individual_results: [],
+    });
+
+    await executeParallelAgentsActivity({
+      agents: [
+        { agent: AGENT_A, input: "{}", weight: 1.0, timeoutSeconds: 900 },
+        { agent: AGENT_B, input: "{}", weight: 1.0, timeoutSeconds: 900 },
+      ],
+      judges: [{ agent_id: "my-judge" }],
+      consensus: { strategy: "weighted_average", threshold: 0.8 },
+      workflowExecutionId: "wf-exec-015",
+      tenantId: "tenant-a",
+    });
+
+    expect(validateWithJudgesMock).toHaveBeenCalledOnce();
+    expect(validateWithJudgesMock.mock.calls[0][1]).toBe("tenant-a");
   });
 
   it("asks the orchestrator to run each agent with its own timeout_seconds", async () => {
@@ -1558,5 +1586,30 @@ describe("a host action heartbeats while it runs, and a gated one's approval is 
       vi.useRealTimers();
       activityContext.current = undefined;
     }
+  });
+});
+
+describe("an Agent state's judges", () => {
+  beforeEach(() => {
+    validateWithJudgesMock.mockReset();
+  });
+
+  it("are asked for their verdict in the run's tenant", async () => {
+    validateWithJudgesMock.mockResolvedValueOnce({
+      score: 0.9,
+      confidence: 0.9,
+      binary_valid: true,
+      reasoning: "",
+      individual_results: [],
+    });
+
+    await activitiesModule.validateOutputActivity({
+      output: "the work",
+      judges: [{ agent_id: "my-judge" }],
+      tenantId: "tenant-a",
+    });
+
+    expect(validateWithJudgesMock).toHaveBeenCalledOnce();
+    expect(validateWithJudgesMock.mock.calls[0][1]).toBe("tenant-a");
   });
 });

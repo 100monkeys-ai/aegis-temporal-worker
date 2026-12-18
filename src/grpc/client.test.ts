@@ -1235,6 +1235,71 @@ describe("cancelAgentExecution", () => {
   });
 });
 
+// gate015's run 8915d900: the panel's judge belonged to the person's own
+// workspace, the worker asked for its verdict with no tenant named, and core
+// looked for the judge among the worker's own agents.
+describe("AegisRuntimeClient.validateWithJudges", () => {
+  beforeEach(() => {
+    vi.resetModules();
+    mocks.runtimeCtorMock.mockReset();
+    mocks.metadataAddMock.mockReset();
+    for (const fn of Object.values(mocks.logger)) {
+      fn.mockReset();
+    }
+  });
+
+  const verdict = {
+    score: 0.9,
+    confidence: 0.9,
+    binary_valid: true,
+    reasoning: "",
+    individual_results: [],
+  };
+
+  function runtimeWith(rpc: ReturnType<typeof vi.fn>) {
+    mocks.runtimeCtorMock.mockImplementation(function () {
+      return {
+        ValidateWithJudges: rpc,
+        close: mocks.closeMock,
+        waitForReady: readyChannel,
+      };
+    });
+  }
+
+  it("asks for the verdict in the run's tenant", async () => {
+    const rpc = vi.fn((_req: any, _meta: any, cb: any) => cb(null, verdict));
+    runtimeWith(rpc);
+
+    const { aegisRuntimeClient } = await import("./client.js");
+    const answer = await aegisRuntimeClient.validateWithJudges(
+      { output: "the work", judges: [{ agent_id: "my-judge" }] },
+      "tenant-a",
+    );
+
+    expect(rpc).toHaveBeenCalledTimes(1);
+    expect(rpc.mock.calls[0][1].entries).toEqual([
+      ["authorization", "Bearer test-token"],
+      ["x-tenant-id", "tenant-a"],
+    ]);
+    expect(answer).toEqual(verdict);
+  });
+
+  it("sends no tenant header when the run names no tenant", async () => {
+    const rpc = vi.fn((_req: any, _meta: any, cb: any) => cb(null, verdict));
+    runtimeWith(rpc);
+
+    const { aegisRuntimeClient } = await import("./client.js");
+    await aegisRuntimeClient.validateWithJudges({
+      output: "the work",
+      judges: [{ agent_id: "my-judge" }],
+    });
+
+    expect(rpc.mock.calls[0][1].entries).toEqual([
+      ["authorization", "Bearer test-token"],
+    ]);
+  });
+});
+
 describe("AegisRuntimeClient.runRepositoryAction", () => {
   beforeEach(() => {
     vi.resetModules();

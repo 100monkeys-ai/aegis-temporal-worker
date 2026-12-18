@@ -3104,6 +3104,49 @@ describe("a ContainerRun step's repository volume and network mode", () => {
     expect(call.tenant_id).toBe("u-test");
   });
 
+  // gate015's run 8915d900: a judge of the person's own workspace is found
+  // only when its verdict is asked for in the run's tenant.
+  it("names the run's tenant when it asks an Agent state's validator and judges for a verdict", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          WRITE: {
+            kind: "Agent",
+            agent: "my-writer",
+            input: "go",
+            pre_execution_validator: "my-gate",
+            judges: [{ agent_id: "my-judge", weight: 1.0 }],
+            transitions: [],
+          },
+        },
+        "WRITE",
+      ),
+    );
+    const completed = { status: "completed", output: "done", iterations: 1 };
+    activityMocks.executeAgentActivity.mockResolvedValue(completed);
+    terminalActivityMocks.executeAgentActivity.mockResolvedValue(completed);
+    activityMocks.validateOutputActivity.mockResolvedValue({
+      score: 0.9,
+      confidence: 0.9,
+      binary_valid: true,
+      reasoning: "",
+    });
+
+    await aegis_workflow({
+      workflow_id: "wf-1",
+      input: {},
+      tenant_id: "u-test",
+    });
+
+    const asked = activityMocks.validateOutputActivity.mock.calls.map(
+      (call) => [call[0].judges[0].agent_id, call[0].tenantId],
+    );
+    expect(asked).toEqual([
+      ["my-gate", "u-test"],
+      ["my-judge", "u-test"],
+    ]);
+  });
+
   it("names the run's tenant on the ParallelContainerRun activity", async () => {
     activityMocks.fetchWorkflowDefinition.mockResolvedValue(
       baseDefinition(

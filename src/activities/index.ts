@@ -875,6 +875,8 @@ export async function validateOutputActivity(params: {
   consensus_threshold?: number;
   context_json?: string;
   securityContextName?: string;
+  /** The run's tenant: the judges are looked for among the agents it sees. */
+  tenantId?: string;
 }): Promise<any> {
   logger.info(
     { judge_count: params.judges.length },
@@ -900,7 +902,10 @@ export async function validateOutputActivity(params: {
   };
 
   try {
-    const response = await aegisRuntimeClient.validateWithJudges(request);
+    const response = await aegisRuntimeClient.validateWithJudges(
+      request,
+      params.tenantId,
+    );
 
     return {
       score: response.score,
@@ -1178,18 +1183,21 @@ export async function executeParallelAgentsActivity(params: {
       .map((r) => `[${r.agent}]:\n${r.output}`)
       .join("\n\n---\n\n");
 
-    const validationResult = await aegisRuntimeClient.validateWithJudges({
-      output: outputsForValidation,
-      judges: params.judges,
-      consensus: {
-        strategy: params.consensus.strategy,
-        threshold: params.consensus.threshold,
+    const validationResult = await aegisRuntimeClient.validateWithJudges(
+      {
+        output: outputsForValidation,
+        judges: params.judges,
+        consensus: {
+          strategy: params.consensus.strategy,
+          threshold: params.consensus.threshold,
+        },
+        context_json: JSON.stringify({
+          execution_id: params.workflowExecutionId,
+        }),
+        security_context_name: params.securityContextName,
       },
-      context_json: JSON.stringify({
-        execution_id: params.workflowExecutionId,
-      }),
-      security_context_name: params.securityContextName,
-    });
+      params.tenantId,
+    );
 
     return {
       consensus: {

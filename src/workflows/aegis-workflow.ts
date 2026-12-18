@@ -1130,6 +1130,7 @@ async function executeState(
             state_name: stateName,
           }),
           securityContextName,
+          tenantId: blackboard.tenant_id as string | undefined,
         });
         if (preValResult.binary_valid === false) {
           await emit("WorkflowIterationFailed", {
@@ -1217,6 +1218,7 @@ async function executeState(
             // Pass execution context so Rust can link judge child executions
             context_json: JSON.stringify({ execution_id: executionId }),
             securityContextName,
+            tenantId: blackboard.tenant_id as string | undefined,
           });
 
           const iterScore: number = validationResult.score ?? 0;

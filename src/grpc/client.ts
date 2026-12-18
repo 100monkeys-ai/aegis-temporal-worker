@@ -762,14 +762,20 @@ class AegisRuntimeClient {
   }
 
   /**
-   * Validate output with judge agents
+   * Ask judge agents for a verdict on an output. The worker's service account
+   * acts in the run's tenant, named by `x-tenant-id`: the orchestrator looks
+   * for each judge among the agents that tenant sees.
    */
   async validateWithJudges(
     request: ValidateRequest,
+    tenantId?: string,
   ): Promise<ValidateResponse> {
     const token = await getServiceToken();
     const meta = new grpc.Metadata();
     if (token) meta.add("authorization", `Bearer ${token}`);
+    if (tenantId) {
+      meta.add("x-tenant-id", tenantId);
+    }
     await this.waitForChannel("ValidateWithJudges");
     return new Promise((resolve, reject) => {
       this.client.ValidateWithJudges(
