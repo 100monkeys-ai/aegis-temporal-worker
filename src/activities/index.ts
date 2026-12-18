@@ -756,7 +756,8 @@ export async function runRepositoryActionActivity(params: {
 
 /**
  * Run a workflow's host action (AEGIS ADR-157 D4) through RunHostAction:
- * host_state_plan, host_state_apply, edge_fleet_invoke or http_check, its
+ * host_state_plan, host_state_apply, edge_fleet_invoke, edge_daemon_release
+ * or http_check, its
  * rendered arguments sent as one JSON object. A refusal is answered, not
  * thrown, and the workflow fails the state with the orchestrator's sentence.
  */
