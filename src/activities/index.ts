@@ -10,7 +10,6 @@ import { getServiceToken } from "../auth/token-manager.js";
 import { bearerHeaders } from "../auth/bearer.js";
 import type {
   ExecuteAgentRequest,
-  ExecuteSystemCommandRequest,
   ValidateRequest,
   StoreTrajectoryPatternRequest,
   TrajectoryStep,
@@ -653,42 +652,6 @@ export async function executeAgentActivity(params: {
     );
   } finally {
     if (heartbeats) clearInterval(heartbeats);
-  }
-}
-
-/**
- * Execute a system command
- */
-export async function executeSystemCommandActivity(params: {
-  command: string;
-  env?: Record<string, string>;
-  workdir?: string;
-  timeout?: number;
-}): Promise<any> {
-  logger.info({ command: params.command }, "Executing system command activity");
-
-  const request: ExecuteSystemCommandRequest = {
-    command: params.command,
-    env: params.env || {},
-    workdir: params.workdir,
-    timeout_seconds: params.timeout,
-  };
-
-  try {
-    const response = await aegisRuntimeClient.executeSystemCommand(request);
-
-    return {
-      status: response.exit_code === 0 ? "success" : "failed",
-      exit_code: response.exit_code,
-      stdout: response.stdout,
-      stderr: response.stderr,
-    };
-  } catch (error) {
-    logger.error(
-      { error, command: params.command },
-      "System command activity failed",
-    );
-    throw error;
   }
 }
 
@@ -1481,7 +1444,6 @@ export async function executeParallelContainerRunActivity(params: {
 export const activities = {
   executeAgentActivity,
   agentRunLimitSecondsActivity,
-  executeSystemCommandActivity,
   validateOutputActivity,
   executeParallelAgentsActivity,
   storeTrajectoryPatternActivity,

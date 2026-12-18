@@ -8,7 +8,6 @@ const { activityMocks, terminalActivityMocks, executeAgentRpcMock } =
     return {
       activityMocks: {
         executeAgentActivity: vi.fn(),
-        executeSystemCommandActivity: vi.fn(),
         validateOutputActivity: vi.fn(),
         executeParallelAgentsActivity,
         storeTrajectoryPatternActivity: vi.fn(),
@@ -53,7 +52,6 @@ vi.mock("../grpc/client.js", () => ({
   cancelAgentExecution: vi.fn(),
   aegisRuntimeClient: {
     executeAgent: executeAgentRpcMock,
-    executeSystemCommand: vi.fn(),
     validateWithJudges: vi.fn(),
     storeTrajectoryPattern: vi.fn(),
     executeContainerRun: vi.fn(),
@@ -114,12 +112,29 @@ describe("aegis_workflow container orchestration behavior", () => {
     }
     executeAgentRpcMock.mockReset();
     activityMocks.publishEventActivity.mockResolvedValue(undefined);
-    activityMocks.executeSystemCommandActivity.mockResolvedValue({
-      status: "success",
-      exit_code: 0,
-      stdout: "ok",
-      stderr: "",
-    });
+  });
+
+  // security-audits/019: a workflow runs no shell command in the
+  // orchestrator. A definition registered before the kind was refused fails
+  // the state, naming ContainerRun, and sends nothing to the orchestrator.
+  it("fails a System state without running it", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          RUN: {
+            kind: "System",
+            command: "env",
+            transitions: [],
+          },
+        },
+        "RUN",
+      ),
+    );
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("failed");
+    expect(result.error).toContain("kind: ContainerRun");
   });
 
   it("stores ContainerRun output shape with nested output object for blackboard templates", async () => {
@@ -167,8 +182,18 @@ describe("aegis_workflow container orchestration behavior", () => {
               { condition: "on_failure", target: "FAIL" },
             ],
           },
-          PASS: { kind: "System", command: "echo pass", transitions: [] },
-          FAIL: { kind: "System", command: "echo fail", transitions: [] },
+          PASS: {
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "echo pass" },
+            transitions: [],
+          },
+          FAIL: {
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "echo fail" },
+            transitions: [],
+          },
         },
         "BUILD",
       ),
@@ -199,8 +224,18 @@ describe("aegis_workflow container orchestration behavior", () => {
               { condition: "on_failure", target: "FAIL" },
             ],
           },
-          PASS: { kind: "System", command: "echo pass", transitions: [] },
-          FAIL: { kind: "System", command: "echo fail", transitions: [] },
+          PASS: {
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "echo pass" },
+            transitions: [],
+          },
+          FAIL: {
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "echo fail" },
+            transitions: [],
+          },
         },
         "BUILD",
       ),
@@ -231,8 +266,18 @@ describe("aegis_workflow container orchestration behavior", () => {
               { condition: "always", target: "PASS" },
             ],
           },
-          PASS: { kind: "System", command: "echo pass", transitions: [] },
-          FAIL: { kind: "System", command: "echo fail", transitions: [] },
+          PASS: {
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "echo pass" },
+            transitions: [],
+          },
+          FAIL: {
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "echo fail" },
+            transitions: [],
+          },
         },
         "BUILD",
       ),
@@ -453,8 +498,9 @@ describe("aegis_workflow container orchestration behavior", () => {
             transitions: [{ condition: "on_success", target: "NEXT" }],
           },
           NEXT: {
-            kind: "System",
-            command: "echo {{PLAN.output.workflow_prompt}}",
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "echo {{PLAN.output.workflow_prompt}}" },
             transitions: [],
           },
         },
@@ -492,11 +538,7 @@ describe("aegis_workflow container orchestration behavior", () => {
     expect(result.blackboard?.PLAN?.output?.workflow_prompt).toBe(
       "generate-workflow",
     );
-    expect(activityMocks.executeSystemCommandActivity).toHaveBeenCalledWith(
-      expect.objectContaining({
-        command: "echo generate-workflow",
-      }),
-    );
+    expect(result.blackboard?.note).toBe("echo generate-workflow");
   });
 
   it("routes the final workflow-creator-validator-agent through the terminal activity proxy and fails cleanly on error", async () => {
@@ -585,13 +627,15 @@ describe("aegis_workflow container orchestration behavior", () => {
             ],
           },
           SEND: {
-            kind: "System",
-            command: "echo send",
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "echo send" },
             transitions: [],
           },
           REJECTED: {
-            kind: "System",
-            command: "echo rejected",
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "echo rejected" },
             transitions: [],
           },
         },
@@ -626,9 +670,7 @@ describe("aegis_workflow container orchestration behavior", () => {
       error:
         "Agent execution failed: Failed to execute task: Max retries exceeded",
     });
-    expect(activityMocks.executeSystemCommandActivity).toHaveBeenCalledWith(
-      expect.objectContaining({ command: "echo rejected" }),
-    );
+    expect(result.blackboard?.note).toBe("echo rejected");
   });
 
   it("fails the run when an Agent state's execution fails and it declares no on_failure transition", async () => {
@@ -642,8 +684,9 @@ describe("aegis_workflow container orchestration behavior", () => {
             transitions: [{ condition: "on_success", target: "SEND" }],
           },
           SEND: {
-            kind: "System",
-            command: "echo send",
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "echo send" },
             transitions: [],
           },
         },
@@ -665,7 +708,6 @@ describe("aegis_workflow container orchestration behavior", () => {
     expect(activityMocks.publishEventActivity).toHaveBeenCalledWith(
       expect.objectContaining({ event_type: "WorkflowExecutionFailed" }),
     );
-    expect(activityMocks.executeSystemCommandActivity).not.toHaveBeenCalled();
   });
 
   it("stores Agent output under a nested output field and transitions out of PLAN on completion", async () => {
@@ -679,8 +721,9 @@ describe("aegis_workflow container orchestration behavior", () => {
             transitions: [{ condition: "on_success", target: "NEXT" }],
           },
           NEXT: {
-            kind: "System",
-            command: "echo {{PLAN.output.workflow_prompt}}",
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "echo {{PLAN.output.workflow_prompt}}" },
             transitions: [],
           },
         },
@@ -702,11 +745,7 @@ describe("aegis_workflow container orchestration behavior", () => {
     expect(result.blackboard?.PLAN?.output?.workflow_prompt).toBe(
       "generate-workflow",
     );
-    expect(activityMocks.executeSystemCommandActivity).toHaveBeenCalledWith(
-      expect.objectContaining({
-        command: "echo generate-workflow",
-      }),
-    );
+    expect(result.blackboard?.note).toBe("echo generate-workflow");
   });
 
   it("renders state.agent Handlebars template before passing agentId to activity", async () => {
@@ -909,8 +948,18 @@ describe("aegis_workflow container orchestration behavior", () => {
               { condition: "on_failure", target: "FAIL" },
             ],
           },
-          PASS: { kind: "System", command: "echo pass", transitions: [] },
-          FAIL: { kind: "System", command: "echo fail", transitions: [] },
+          PASS: {
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "echo pass" },
+            transitions: [],
+          },
+          FAIL: {
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "echo fail" },
+            transitions: [],
+          },
         },
         "TEST",
       ),
@@ -1166,28 +1215,22 @@ describe("Handlebars keys helper", () => {
       baseDefinition(
         {
           CHECK: {
-            kind: "System",
-            command: "echo {{{keys input.inputs}}}",
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "echo {{{keys input.inputs}}}" },
             transitions: [],
           },
         },
         "CHECK",
       ),
     );
-    activityMocks.executeSystemCommandActivity.mockResolvedValue({
-      status: "success",
-      exit_code: 0,
-      stdout: "ok",
-      stderr: "",
-    });
 
-    await aegis_workflow({
+    const result = await aegis_workflow({
       workflow_id: "wf-1",
       input: { inputs: { a: 1, b: 2 } },
     });
 
-    const call = activityMocks.executeSystemCommandActivity.mock.calls[0][0];
-    expect(call.command).toBe('echo ["a","b"]');
+    expect(result.blackboard?.note).toBe('echo ["a","b"]');
   });
 
   it("keys helper parses JSON string inputs and extracts keys", async () => {
@@ -1199,28 +1242,22 @@ describe("Handlebars keys helper", () => {
       baseDefinition(
         {
           CHECK: {
-            kind: "System",
-            command: "echo {{{keys input.inputs}}}",
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "echo {{{keys input.inputs}}}" },
             transitions: [],
           },
         },
         "CHECK",
       ),
     );
-    activityMocks.executeSystemCommandActivity.mockResolvedValue({
-      status: "success",
-      exit_code: 0,
-      stdout: "ok",
-      stderr: "",
-    });
 
-    await aegis_workflow({
+    const result = await aegis_workflow({
       workflow_id: "wf-1",
       input: { inputs: '{"log":"hello","level":"info"}' },
     });
 
-    const call = activityMocks.executeSystemCommandActivity.mock.calls[0][0];
-    expect(call.command).toBe('echo ["log","level"]');
+    expect(result.blackboard?.note).toBe('echo ["log","level"]');
   });
 
   it("keys helper returns empty array for invalid JSON strings", async () => {
@@ -1232,28 +1269,22 @@ describe("Handlebars keys helper", () => {
       baseDefinition(
         {
           CHECK: {
-            kind: "System",
-            command: "echo {{{keys input.inputs}}}",
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "echo {{{keys input.inputs}}}" },
             transitions: [],
           },
         },
         "CHECK",
       ),
     );
-    activityMocks.executeSystemCommandActivity.mockResolvedValue({
-      status: "success",
-      exit_code: 0,
-      stdout: "ok",
-      stderr: "",
-    });
 
-    await aegis_workflow({
+    const result = await aegis_workflow({
       workflow_id: "wf-1",
       input: { inputs: "not-valid-json" },
     });
 
-    const call = activityMocks.executeSystemCommandActivity.mock.calls[0][0];
-    expect(call.command).toBe("echo []");
+    expect(result.blackboard?.note).toBe("echo []");
   });
 
   it("keys helper returns empty array for non-object values", async () => {
@@ -1265,28 +1296,22 @@ describe("Handlebars keys helper", () => {
       baseDefinition(
         {
           CHECK: {
-            kind: "System",
-            command: "echo {{{keys input.missing}}}",
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "echo {{{keys input.missing}}}" },
             transitions: [],
           },
         },
         "CHECK",
       ),
     );
-    activityMocks.executeSystemCommandActivity.mockResolvedValue({
-      status: "success",
-      exit_code: 0,
-      stdout: "ok",
-      stderr: "",
-    });
 
-    await aegis_workflow({
+    const result = await aegis_workflow({
       workflow_id: "wf-1",
       input: {},
     });
 
-    const call = activityMocks.executeSystemCommandActivity.mock.calls[0][0];
-    expect(call.command).toBe("echo []");
+    expect(result.blackboard?.note).toBe("echo []");
   });
 });
 
@@ -1533,12 +1558,6 @@ describe("output template evaluation", () => {
     }
     executeAgentRpcMock.mockReset();
     activityMocks.publishEventActivity.mockResolvedValue(undefined);
-    activityMocks.executeSystemCommandActivity.mockResolvedValue({
-      status: "success",
-      exit_code: 0,
-      stdout: "ok",
-      stderr: "",
-    });
   });
 
   it("renders output_template Handlebars expressions from blackboard into final_output", async () => {
@@ -1771,12 +1790,6 @@ describe("max_state_visits and max_total_transitions", () => {
     }
     executeAgentRpcMock.mockReset();
     activityMocks.publishEventActivity.mockResolvedValue(undefined);
-    activityMocks.executeSystemCommandActivity.mockResolvedValue({
-      status: "success",
-      exit_code: 0,
-      stdout: "ok",
-      stderr: "",
-    });
   });
 
   it("terminates workflow when a state exceeds its explicit max_state_visits", async () => {
@@ -1786,14 +1799,16 @@ describe("max_state_visits and max_total_transitions", () => {
       baseDefinition(
         {
           A: {
-            kind: "System",
-            command: "echo a",
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "echo a" },
             max_state_visits: 2,
             transitions: [{ condition: "always", target: "B" }],
           },
           B: {
-            kind: "System",
-            command: "echo b",
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "echo b" },
             transitions: [{ condition: "always", target: "A" }],
           },
         },
@@ -1825,13 +1840,15 @@ describe("max_state_visits and max_total_transitions", () => {
       baseDefinition(
         {
           A: {
-            kind: "System",
-            command: "echo a",
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "echo a" },
             transitions: [{ condition: "always", target: "B" }],
           },
           B: {
-            kind: "System",
-            command: "echo b",
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "echo b" },
             transitions: [{ condition: "always", target: "A" }],
           },
         },
@@ -1854,20 +1871,23 @@ describe("max_state_visits and max_total_transitions", () => {
       ...baseDefinition(
         {
           A: {
-            kind: "System",
-            command: "echo a",
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "echo a" },
             max_state_visits: 20,
             transitions: [{ condition: "always", target: "B" }],
           },
           B: {
-            kind: "System",
-            command: "echo b",
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "echo b" },
             max_state_visits: 20,
             transitions: [{ condition: "always", target: "C" }],
           },
           C: {
-            kind: "System",
-            command: "echo c",
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "echo c" },
             max_state_visits: 20,
             transitions: [{ condition: "always", target: "A" }],
           },
@@ -1905,14 +1925,16 @@ describe("max_state_visits and max_total_transitions", () => {
       ...baseDefinition(
         {
           A: {
-            kind: "System",
-            command: "echo a",
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "echo a" },
             max_state_visits: 2,
             transitions: [{ condition: "always", target: "B" }],
           },
           B: {
-            kind: "System",
-            command: "echo b",
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "echo b" },
             transitions: [{ condition: "always", target: "A" }],
           },
         },
@@ -1959,8 +1981,9 @@ describe("max_state_visits and max_total_transitions", () => {
       ...baseDefinition(
         {
           A: {
-            kind: "System",
-            command: "echo a",
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "echo a" },
             max_state_visits: 1,
             transitions: [{ condition: "always", target: "A" }],
           },
@@ -1991,8 +2014,9 @@ describe("max_state_visits and max_total_transitions", () => {
       ...baseDefinition(
         {
           A: {
-            kind: "System",
-            command: "echo a",
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "echo a" },
             max_state_visits: 20,
             transitions: [{ condition: "always", target: "A" }],
           },
@@ -2018,15 +2042,17 @@ describe("max_state_visits and max_total_transitions", () => {
       baseDefinition(
         {
           A: {
-            kind: "System",
-            command: "echo a",
+            kind: "ContainerRun",
+            container_run_name: "build",
+            container_run_image: "rust:1.75",
+            container_run_command: ["cargo", "build"],
             transitions: [],
           },
         },
         "A",
       ),
     );
-    activityMocks.executeSystemCommandActivity.mockRejectedValue(
+    activityMocks.executeContainerRunActivity.mockRejectedValue(
       new Error("command crashed"),
     );
 
@@ -2207,22 +2233,27 @@ describe("score transitions read the score a state carries", () => {
     }
     executeAgentRpcMock.mockReset();
     activityMocks.publishEventActivity.mockResolvedValue(undefined);
-    activityMocks.executeSystemCommandActivity.mockResolvedValue({
-      status: "success",
-      exit_code: 0,
-      stdout: "ok",
-      stderr: "",
-    });
   });
 
   const terminals = {
-    DONE: { kind: "System" as const, command: "echo done", transitions: [] },
-    FAILED: {
-      kind: "System" as const,
-      command: "echo failed",
+    DONE: {
+      kind: "Action" as const,
+      action: "update_blackboard",
+      args: { note: "echo done" },
       transitions: [],
     },
-    OTHER: { kind: "System" as const, command: "echo other", transitions: [] },
+    FAILED: {
+      kind: "Action" as const,
+      action: "update_blackboard",
+      args: { note: "echo failed" },
+      transitions: [],
+    },
+    OTHER: {
+      kind: "Action" as const,
+      action: "update_blackboard",
+      args: { note: "echo other" },
+      transitions: [],
+    },
   };
 
   const scoreRoutes = [
@@ -2345,7 +2376,6 @@ describe("score transitions read the score a state carries", () => {
     expect(result.status).toBe("failed");
     expect(result.error).toBe(expectedError);
     expect(result.final_state).toBe("PARSE_AND_VALIDATE");
-    expect(activityMocks.executeSystemCommandActivity).not.toHaveBeenCalled();
     const failed = failedEvents();
     expect(failed).toHaveLength(1);
     expect(failed[0].error).toBe(expectedError);
@@ -2364,7 +2394,12 @@ describe("score transitions read the score a state carries", () => {
               { condition: "score_below", threshold: 0.7, target: "FAILED" },
             ],
           },
-          NEXT: { kind: "System", command: "echo next", transitions: [] },
+          NEXT: {
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "echo next" },
+            transitions: [],
+          },
           ...terminals,
         },
         "PARSE_AND_VALIDATE",
@@ -2435,9 +2470,6 @@ describe("score transitions read the score a state carries", () => {
           'State "PARSE_AND_VALIDATE" carries no score for its score transitions',
         );
         expect(result.final_state).toBe("PARSE_AND_VALIDATE");
-        expect(
-          activityMocks.executeSystemCommandActivity,
-        ).not.toHaveBeenCalled();
       },
     );
   });
@@ -2688,7 +2720,6 @@ describe("score transitions read the score a state carries", () => {
 
       expect(result.error).toBe(noScoreError("CHECK"));
       expect(result.status).toBe("failed");
-      expect(activityMocks.executeSystemCommandActivity).not.toHaveBeenCalled();
     });
 
     it("fails the run, naming the state, when it declares only score_and_confidence_above and carries no score", async () => {
@@ -2718,7 +2749,6 @@ describe("score transitions read the score a state carries", () => {
 
       expect(result.error).toBe(noScoreError("PANEL"));
       expect(result.status).toBe("failed");
-      expect(activityMocks.executeSystemCommandActivity).not.toHaveBeenCalled();
     });
   });
 });
@@ -2863,11 +2893,6 @@ describe("a ParallelAgents state's activity limit follows its agents' run limits
     vi.mocked(proxyActivities).mockClear();
     agentRunLimitSecondsMock.mockClear();
     activityMocks.publishEventActivity.mockResolvedValue(undefined);
-    activityMocks.executeSystemCommandActivity.mockResolvedValue({
-      exit_code: 0,
-      stdout: "",
-      stderr: "",
-    });
     activityMocks.executeParallelAgentsActivity.mockResolvedValue({
       consensus: {
         score: 0.99,
@@ -2889,7 +2914,12 @@ describe("a ParallelAgents state's activity limit follows its agents' run limits
               { condition: "score_above", threshold: 0.95, target: "DONE" },
             ],
           },
-          DONE: { kind: "System", command: "echo done", transitions: [] },
+          DONE: {
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "echo done" },
+            transitions: [],
+          },
         },
         "AUDIT",
       ),
@@ -3309,17 +3339,16 @@ describe("a Human gate shows its rendered prompt and carries the person's feedba
               },
             ],
           },
-          DONE: { kind: "System", command: "true", transitions: [] },
+          DONE: {
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "true" },
+            transitions: [],
+          },
         },
         "ANALYZE",
       ),
     );
-    activityMocks.executeSystemCommandActivity.mockResolvedValue({
-      status: "success",
-      exit_code: 0,
-      stdout: "",
-      stderr: "",
-    });
   }
 
   function humanInputRequested() {
@@ -3427,7 +3456,6 @@ describe("a Human gate shows its rendered prompt and carries the person's feedba
 
     // No answer the gate takes ever came: the gate times out there.
     expect(result.status).toBe("failed");
-    expect(activityMocks.executeSystemCommandActivity).not.toHaveBeenCalled();
     expect(humanInputRequested()).toHaveLength(2);
     expect(humanInputRequested()[1].prompt).toBe(
       `"approved" is not an answer this gate takes; answer yes or no.\n\n${GATE_PROMPT}`,
@@ -3449,7 +3477,6 @@ describe("a Human gate shows its rendered prompt and carries the person's feedba
 
     expect(result.status).toBe("completed");
     expect(result.final_state).toBe("DONE");
-    expect(activityMocks.executeSystemCommandActivity).toHaveBeenCalledTimes(1);
     expect(activityMocks.executeAgentActivity).toHaveBeenCalledTimes(1);
     expect(result.blackboard?.APPROVE).toEqual({
       response: "yes",
@@ -3470,17 +3497,16 @@ describe("a Human gate shows its rendered prompt and carries the person's feedba
               { condition: "input_equals", value: "ship", target: "DONE" },
             ],
           },
-          DONE: { kind: "System", command: "true", transitions: [] },
+          DONE: {
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "true" },
+            transitions: [],
+          },
         },
         "APPROVE",
       ),
     );
-    activityMocks.executeSystemCommandActivity.mockResolvedValue({
-      status: "success",
-      exit_code: 0,
-      stdout: "",
-      stderr: "",
-    });
   }
 
   it("accepts 'ship' at an input_equals: ship gate", async () => {
@@ -3574,17 +3600,16 @@ describe("a Human gate shows its rendered prompt and carries the person's feedba
                 },
               ],
             },
-            DONE: { kind: "System", command: "true", transitions: [] },
+            DONE: {
+              kind: "Action",
+              action: "update_blackboard",
+              args: { note: "true" },
+              transitions: [],
+            },
           },
           "ANALYZE",
         ),
       );
-      activityMocks.executeSystemCommandActivity.mockResolvedValue({
-        status: "success",
-        exit_code: 0,
-        stdout: "",
-        stderr: "",
-      });
     }
 
     it("posts each of the Forge's two gates with its state name, responses yes and no, and a deadline one timeout after the post", async () => {
@@ -3666,17 +3691,16 @@ describe("a Human gate shows its rendered prompt and carries the person's feedba
               prompt: "Anything to add?",
               transitions: [{ condition: "always", target: "DONE" }],
             },
-            DONE: { kind: "System", command: "true", transitions: [] },
+            DONE: {
+              kind: "Action",
+              action: "update_blackboard",
+              args: { note: "true" },
+              transitions: [],
+            },
           },
           "NOTE",
         ),
       );
-      activityMocks.executeSystemCommandActivity.mockResolvedValue({
-        status: "success",
-        exit_code: 0,
-        stdout: "",
-        stderr: "",
-      });
       signals.push(["ship it on Friday"]);
 
       const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
@@ -3792,17 +3816,16 @@ describe("a Human gate shows its rendered prompt and carries the person's feedba
                 { condition: "input_equals_no", target: "DONE" },
               ],
             },
-            DONE: { kind: "System", command: "true", transitions: [] },
+            DONE: {
+              kind: "Action",
+              action: "update_blackboard",
+              args: { note: "true" },
+              transitions: [],
+            },
           },
           "APPROVE",
         ),
       );
-      activityMocks.executeSystemCommandActivity.mockResolvedValue({
-        status: "success",
-        exit_code: 0,
-        stdout: "",
-        stderr: "",
-      });
 
       const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
 
@@ -3826,12 +3849,6 @@ describe("an Action state runs the workflow's own operation", () => {
       fn.mockReset();
     }
     activityMocks.publishEventActivity.mockResolvedValue(undefined);
-    activityMocks.executeSystemCommandActivity.mockResolvedValue({
-      status: "success",
-      exit_code: 0,
-      stdout: "",
-      stderr: "",
-    });
     activityMocks.executeAgentActivity.mockResolvedValue({
       status: "completed",
       output: "{}",
@@ -3876,7 +3893,6 @@ describe("an Action state runs the workflow's own operation", () => {
       input: { mailbox: "jeshua@100monkeys.ai", page_prefix: "" },
     });
 
-    expect(activityMocks.executeSystemCommandActivity).not.toHaveBeenCalled();
     expect(activityMocks.runRepositoryActionActivity).not.toHaveBeenCalled();
     expect(activityMocks.executeAgentActivity.mock.calls[0][0].input).toBe(
       "mailbox jeshua@100monkeys.ai, prefix outreach",
@@ -3958,7 +3974,6 @@ describe("an Action state runs the workflow's own operation", () => {
         `update_blackboard cannot write the reserved key '${key}'.`,
       );
       expect(result.final_state).toBe("SEED");
-      expect(activityMocks.executeSystemCommandActivity).not.toHaveBeenCalled();
       expect(activityMocks.executeAgentActivity).not.toHaveBeenCalled();
       expect(result.blackboard?.mailbox).toBeUndefined();
       expect(result.blackboard?.SEED).toBeUndefined();
@@ -4044,7 +4059,6 @@ describe("an Action state runs the workflow's own operation", () => {
         tenant_id: "tenant-a",
       });
 
-      expect(activityMocks.executeSystemCommandActivity).not.toHaveBeenCalled();
       expect(activityMocks.runRepositoryActionActivity).toHaveBeenCalledTimes(
         1,
       );
@@ -4179,7 +4193,6 @@ describe("an Action state runs the workflow's own operation", () => {
     });
 
     expect(result.error).toBeUndefined();
-    expect(activityMocks.executeSystemCommandActivity).not.toHaveBeenCalled();
     expect(activityMocks.runRepositoryActionActivity).toHaveBeenCalledTimes(1);
     expect(activityMocks.runRepositoryActionActivity).toHaveBeenCalledWith({
       workflow_execution_id: "exec-123",
@@ -4234,7 +4247,6 @@ describe("an Action state runs the workflow's own operation", () => {
         sentence,
       },
     });
-    expect(activityMocks.executeSystemCommandActivity).not.toHaveBeenCalled();
   });
 
   it("a repository answer's sentence fails the state with that sentence, and on_failure takes it", async () => {
@@ -4289,7 +4301,6 @@ describe("an Action state runs the workflow's own operation", () => {
       },
     });
     expect(result.blackboard?.outcome).toBe(sentence);
-    expect(activityMocks.executeSystemCommandActivity).not.toHaveBeenCalled();
   });
 
   it("an edge_daemon_release state reaches RunHostAction with its rendered args, and the run's hosts are the output", async () => {
@@ -4340,7 +4351,6 @@ describe("an Action state runs the workflow's own operation", () => {
       tenant_id: "tenant-a",
     });
     expect(activityMocks.runRepositoryActionActivity).not.toHaveBeenCalled();
-    expect(activityMocks.executeSystemCommandActivity).not.toHaveBeenCalled();
     expect(result.blackboard?.RELEASE).toEqual({
       status: "success",
       exit_code: 0,
@@ -4382,7 +4392,10 @@ describe("an Action state runs the workflow's own operation", () => {
   }
 
   const applied = {
-    result_json: JSON.stringify({ name: "temporal-worker-pod", failed_hosts: 0 }),
+    result_json: JSON.stringify({
+      name: "temporal-worker-pod",
+      failed_hosts: 0,
+    }),
     ok: true,
   };
 
@@ -4496,13 +4509,11 @@ describe("an Action state runs the workflow's own operation", () => {
     expect(terminalActivityMocks.runHostActionActivity).toHaveBeenCalledTimes(
       1,
     );
-    expect(activityMocks.awaitHostActionApprovalActivity).toHaveBeenCalledWith(
-      {
-        workflow_execution_id: "exec-123",
-        approval_id: "6392b8fc-e7e8-43e8-acb7-f11f60659cf0",
-        tenant_id: "tenant-a",
-      },
-    );
+    expect(activityMocks.awaitHostActionApprovalActivity).toHaveBeenCalledWith({
+      workflow_execution_id: "exec-123",
+      approval_id: "6392b8fc-e7e8-43e8-acb7-f11f60659cf0",
+      tenant_id: "tenant-a",
+    });
     // The wait has its own limit, beyond the gate's 72 hours, and heartbeats,
     // so a replaced worker's wait resumes on another worker.
     expect(proxyActivities).toHaveBeenCalledWith({
@@ -4561,7 +4572,6 @@ describe("an Action state runs the workflow's own operation", () => {
     expect(result.error).toBe(
       "unknown action 'repository_push'; the actions are update_blackboard, repository_diff, repository_commit, repository_land, tree_diff, tree_write, drift_report, tree_land, tree_cut, archive_render, archive_push, archive_deploy_wait, image_generate, host_state_plan, host_state_apply, edge_fleet_invoke, edge_daemon_release, http_check, tool_call, provider_state_plan, provider_state_apply",
     );
-    expect(activityMocks.executeSystemCommandActivity).not.toHaveBeenCalled();
     expect(activityMocks.runRepositoryActionActivity).not.toHaveBeenCalled();
     expect(activityMocks.runImageGenerateActivity).not.toHaveBeenCalled();
     expect(result.blackboard?.STEP).toBeUndefined();
@@ -4613,7 +4623,6 @@ describe("an Action state runs the workflow's own operation", () => {
       tenant_id: "tenant-a",
     });
 
-    expect(activityMocks.executeSystemCommandActivity).not.toHaveBeenCalled();
     expect(activityMocks.runRepositoryActionActivity).not.toHaveBeenCalled();
     expect(activityMocks.runImageGenerateActivity).toHaveBeenCalledTimes(1);
     expect(activityMocks.runImageGenerateActivity.mock.calls[0][0]).toEqual({
@@ -4737,7 +4746,6 @@ describe("an Action state runs the workflow's own operation", () => {
       expect(result.final_state).toBe("DRAW");
       expect(result.error).toBe("'prompt' is required: what the image shows");
       expect(activityMocks.runImageGenerateActivity).not.toHaveBeenCalled();
-      expect(activityMocks.executeSystemCommandActivity).not.toHaveBeenCalled();
       expect(result.blackboard?.DRAW).toBeUndefined();
     },
   );
@@ -4746,184 +4754,3 @@ describe("an Action state runs the workflow's own operation", () => {
 // A System state runs a shell command only. One whose rendered command is an
 // action's name is refused before any process starts, and never reaches a
 // shell or the orchestrator's repository action.
-describe("a System state written as an action is refused", () => {
-  beforeEach(() => {
-    for (const fn of Object.values(activityMocks)) {
-      fn.mockReset();
-    }
-    activityMocks.publishEventActivity.mockResolvedValue(undefined);
-    activityMocks.executeSystemCommandActivity.mockResolvedValue({
-      status: "success",
-      exit_code: 0,
-      stdout: "",
-      stderr: "",
-    });
-    activityMocks.runRepositoryActionActivity.mockResolvedValue({
-      commit_sha: "abc1234",
-      branch: "aegis/run-exec-123",
-      ref: "main",
-    });
-    activityMocks.executeAgentActivity.mockResolvedValue({
-      status: "completed",
-      output: "{}",
-      iterations: 1,
-    });
-  });
-
-  const names = [
-    "update_blackboard",
-    "repository_diff",
-    "repository_commit",
-    "repository_land",
-    "tree_diff",
-    "tree_write",
-    "drift_report",
-    "tree_land",
-    "tree_cut",
-    "archive_render",
-    "archive_push",
-    "image_generate",
-  ];
-
-  const forms: Array<
-    [string, (name: string) => string, Record<string, unknown>]
-  > = [
-    ["written literally", (name) => name, {}],
-    ["written with surrounding space", (name) => `  ${name}\n`, {}],
-    ["rendered from a template", () => "{{blackboard.step_command}}", {}],
-  ];
-
-  for (const name of names) {
-    it.each(forms)(
-      `'${name}' %s fails the state with the refusal and starts no process`,
-      async (_form, command) => {
-        activityMocks.fetchWorkflowDefinition.mockResolvedValue(
-          baseDefinition(
-            {
-              STEP: {
-                kind: "System",
-                command: command(name),
-                env: { message: "the-forge: {{input.task}}" },
-                transitions: [
-                  { condition: "on_success", target: "AFTER" },
-                  { condition: "on_failure", target: "AFTER" },
-                ],
-              },
-              AFTER: {
-                kind: "Agent",
-                agent: "after",
-                input: "after",
-                transitions: [],
-              },
-            },
-            "STEP",
-          ),
-        );
-
-        const result = await aegis_workflow({
-          workflow_id: "wf-1",
-          input: { task: "name the judge" },
-          blackboard: { step_command: name },
-        });
-
-        expect(result.status).toBe("failed");
-        expect(result.final_state).toBe("STEP");
-        expect(result.error).toBe(
-          `a System state runs a shell command; '${name}' is an action: write kind: Action, action: ${name}`,
-        );
-        expect(
-          activityMocks.executeSystemCommandActivity,
-        ).toHaveBeenCalledTimes(0);
-        expect(activityMocks.runRepositoryActionActivity).toHaveBeenCalledTimes(
-          0,
-        );
-        expect(activityMocks.executeAgentActivity).toHaveBeenCalledTimes(0);
-        expect(result.blackboard?.STEP).toBeUndefined();
-        expect(result.blackboard?.message).toBeUndefined();
-      },
-    );
-  }
-
-  it("an ordinary command still runs through the system command activity", async () => {
-    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
-      baseDefinition(
-        {
-          RUN: {
-            kind: "System",
-            command: "{{blackboard.step_command}} --stat",
-            env: { mailbox: "{{input.mailbox}}" },
-            transitions: [],
-          },
-        },
-        "RUN",
-      ),
-    );
-
-    const result = await aegis_workflow({
-      workflow_id: "wf-1",
-      input: { mailbox: "jeshua@100monkeys.ai" },
-      blackboard: { step_command: "repository_diff" },
-    });
-
-    expect(result.status).toBe("completed");
-    expect(activityMocks.runRepositoryActionActivity).toHaveBeenCalledTimes(0);
-    expect(activityMocks.executeSystemCommandActivity).toHaveBeenCalledTimes(1);
-    expect(activityMocks.executeSystemCommandActivity).toHaveBeenCalledWith(
-      expect.objectContaining({
-        command: "repository_diff --stat",
-        env: { mailbox: "jeshua@100monkeys.ai" },
-      }),
-    );
-  });
-
-  it("a command that only begins with an action's name still runs: update_blackboard --dry-run", async () => {
-    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
-      baseDefinition(
-        {
-          RUN: {
-            kind: "System",
-            command: "update_blackboard --dry-run",
-            env: { mailbox: "{{input.mailbox}}" },
-            transitions: [],
-          },
-        },
-        "RUN",
-      ),
-    );
-
-    const result = await aegis_workflow({
-      workflow_id: "wf-1",
-      input: { mailbox: "jeshua@100monkeys.ai" },
-    });
-
-    expect(activityMocks.executeSystemCommandActivity).toHaveBeenCalledWith(
-      expect.objectContaining({
-        command: "update_blackboard --dry-run",
-        env: { mailbox: "jeshua@100monkeys.ai" },
-      }),
-    );
-    expect(result.blackboard?.mailbox).toBeUndefined();
-  });
-
-  it("a command that only begins with an action's name still runs: repository_diff --stat", async () => {
-    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
-      baseDefinition(
-        {
-          RUN: {
-            kind: "System",
-            command: "repository_diff --stat",
-            transitions: [],
-          },
-        },
-        "RUN",
-      ),
-    );
-
-    await aegis_workflow({ workflow_id: "wf-1", input: {} });
-
-    expect(activityMocks.runRepositoryActionActivity).not.toHaveBeenCalled();
-    expect(activityMocks.executeSystemCommandActivity).toHaveBeenCalledWith(
-      expect.objectContaining({ command: "repository_diff --stat" }),
-    );
-  });
-});

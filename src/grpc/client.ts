@@ -13,8 +13,6 @@ import { PROTO_LOADER_OPTIONS, PROTO_PATH } from "./proto-options.js";
 import type {
   ExecuteAgentRequest,
   ExecutionEvent,
-  ExecuteSystemCommandRequest,
-  ExecuteSystemCommandResponse,
   ValidateRequest,
   ValidateResponse,
   QueryCortexRequest,
@@ -760,36 +758,6 @@ class AegisRuntimeClient {
         logger.error({ error }, "Agent execution failed");
         reject(error);
       });
-    });
-  }
-
-  /**
-   * Execute a system command
-   */
-  async executeSystemCommand(
-    request: ExecuteSystemCommandRequest,
-  ): Promise<ExecuteSystemCommandResponse> {
-    const token = await getServiceToken();
-    const meta = new grpc.Metadata();
-    if (token) meta.add("authorization", `Bearer ${token}`);
-    await this.waitForChannel("ExecuteSystemCommand");
-    return new Promise((resolve, reject) => {
-      this.client.ExecuteSystemCommand(
-        request,
-        meta,
-        (error: Error | null, response: ExecuteSystemCommandResponse) => {
-          if (error) {
-            logger.error({ error }, "System command execution failed");
-            reject(error);
-          } else {
-            logger.info(
-              { exit_code: response.exit_code },
-              "System command completed",
-            );
-            resolve(response);
-          }
-        },
-      );
     });
   }
 

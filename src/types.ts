@@ -226,11 +226,6 @@ export interface WorkflowState {
   /** Optional judge agent ID for pre-execution semantic tool validation (ADR-049 Pillar 1) */
   pre_execution_validator?: string;
 
-  // System-specific fields
-  command?: string;
-  env?: Record<string, string>;
-  workdir?: string;
-
   // Action-specific fields: the workflow's own operation, named literally,
   // and its arguments, each a template rendered when the state runs.
   action?: string;
@@ -405,16 +400,6 @@ export interface AgentExecutionResult {
 }
 
 /**
- * System command execution result
- */
-export interface SystemCommandResult {
-  exit_code: number;
-  stdout: string;
-  stderr: string;
-  duration_ms: number;
-}
-
-/**
  * Validation result (gradient scoring)
  */
 export interface ValidationResult {
@@ -555,16 +540,6 @@ export interface ExecutionEvent {
   final_output?: string;
   reason?: string;
   total_iterations?: number;
-}
-
-/**
- * Request to execute a system command
- */
-export interface ExecuteSystemCommandRequest {
-  command: string;
-  env?: Record<string, string>;
-  workdir?: string;
-  timeout_seconds?: number;
 }
 
 /**
@@ -729,16 +704,6 @@ export interface BlackboardRepository {
   started_from: string | null;
   /** The tracked test files, `{{repository.tests}}`; null when not listed. */
   tests: string[] | null;
-}
-
-/**
- * Response from system command execution
- */
-export interface ExecuteSystemCommandResponse {
-  exit_code: number;
-  stdout: string;
-  stderr: string;
-  duration_ms: number;
 }
 
 /**

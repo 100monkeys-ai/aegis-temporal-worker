@@ -148,7 +148,6 @@ function parallelAgentsActivity(limitSeconds: number) {
 }
 
 const {
-  executeSystemCommandActivity,
   validateOutputActivity,
   storeTrajectoryPatternActivity,
   fetchWorkflowDefinition,
@@ -335,6 +334,13 @@ const HOST_ACTION_PLACEMENT_ATTEMPTS = 6;
 
 /** The wait before a step refused for placement is placed again, per attempt. */
 const HOST_ACTION_PLACEMENT_BACKOFF_MS = 5_000;
+
+/**
+ * The refusal of a `System` state, the orchestrator's own sentence: no
+ * workflow runs a shell command in the orchestrator (security-audits/019).
+ */
+export const SYSTEM_STATE_REFUSAL =
+  "kind: System is not supported: a workflow runs a command in a container. Write kind: ContainerRun with an image and a command, or kind: Action for the workflow's own operations.";
 
 /**
  * The workflow's own operations, in the order a refusal names them: an
@@ -1300,36 +1306,10 @@ async function executeState(
       return lastOutput;
 
     case "System":
-      if (!state.command) throw new Error("Invalid System State");
-      const env: Record<string, string> = {};
-      if (state.env) {
-        for (const [k, v] of Object.entries(state.env)) {
-          env[k] = renderTemplate(String(v), blackboard);
-        }
-      }
-      const resolvedCommand = renderTemplate(state.command, blackboard);
-      if (!resolvedCommand || resolvedCommand.trim() === "") {
-        throw new Error(
-          `Template resolution failed: "${state.command}" resolved to empty string. Check blackboard keys.`,
-        );
-      }
-      // A System state runs a shell command only. A rendered command that is
-      // one of the workflow's own actions is refused before any process
-      // starts, so such a string never reaches a shell.
-      if ((ACTIONS as readonly string[]).includes(resolvedCommand.trim())) {
-        const name = resolvedCommand.trim();
-        throw new Error(
-          `a System state runs a shell command; '${name}' is an action: write kind: Action, action: ${name}`,
-        );
-      }
-      return await executeSystemCommandActivity({
-        command: resolvedCommand,
-        env,
-        workdir: state.workdir
-          ? renderTemplate(state.workdir, blackboard)
-          : undefined,
-        timeout: state.timeout ? parseTimeout(state.timeout) : undefined,
-      });
+      // A System state ran its command with `sh -c` inside the orchestrator;
+      // no workflow runs one. A definition registered before the kind was
+      // refused fails here and sends nothing (security-audits/019).
+      throw new Error(SYSTEM_STATE_REFUSAL);
 
     case "Action": {
       if (!state.action)
