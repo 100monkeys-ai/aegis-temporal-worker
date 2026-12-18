@@ -25,18 +25,23 @@ jobs:
           cache: "npm"
 
       - name: Install dependencies
+        id: install
         run: npm ci
 
       - name: Lint
         run: npm run lint
 
+      # Each check runs after a failed one too (but not after a failed
+      # install): one CI run per cut reports every failure.
       - name: Build
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: npm run build
 
       # Every image is pulled from our registry, ghcr.io/100monkeys-ai, the
       # mirror for a third-party one (scripts/ci/base-images.sh, the same
       # guard aegis-orchestrator runs).
       - name: Images from our registry
+        if: ${{ !cancelled() }}
         run: scripts/ci/base-images.sh
 
   test:
