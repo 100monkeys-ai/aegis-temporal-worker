@@ -6,9 +6,11 @@ const {
   executeAgentMock,
   runRepositoryActionMock,
   runImageGenerateMock,
+  runHostActionMock,
   cancelMock,
   activityContext,
 } = vi.hoisted(() => ({
+  runHostActionMock: vi.fn(),
   executeContainerRunMock: vi.fn(),
   runRepositoryActionMock: vi.fn(),
   runImageGenerateMock: vi.fn(),
@@ -44,6 +46,7 @@ vi.mock("../grpc/client.js", () => ({
     executeAgent: executeAgentMock,
     runRepositoryAction: runRepositoryActionMock,
     runImageGenerate: runImageGenerateMock,
+    runHostAction: runHostActionMock,
     executeSystemCommand: vi.fn(),
     validateWithJudges: vi.fn(),
     storeTrajectoryPattern: vi.fn(),
@@ -1408,5 +1411,112 @@ describe("runImageGenerateActivity", () => {
         prompt: "a monkey",
       }),
     ).rejects.toThrow("UNAVAILABLE");
+  });
+});
+
+describe("a host action heartbeats while it runs, and a gated one's approval is waited for apart from it (ADR-157 D6)", () => {
+  beforeEach(() => {
+    runHostActionMock.mockReset();
+    activityContext.current = undefined;
+  });
+
+  function inActivity() {
+    const heartbeat = vi.fn();
+    activityContext.current = {
+      info: { heartbeatDetails: undefined, startToCloseTimeoutMs: 7_200_000 },
+      heartbeat,
+      cancellationSignal: new AbortController().signal,
+    };
+    return heartbeat;
+  }
+
+  it("heartbeats while the orchestrator runs the action and stops once it answers", async () => {
+    vi.useFakeTimers();
+    try {
+      const heartbeat = inActivity();
+      let finish: (answer: unknown) => void = () => {};
+      runHostActionMock.mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      );
+
+      const step = activitiesModule.runHostActionActivity({
+        workflow_execution_id: "exec-1",
+        action: "host_state_apply",
+        args: { name: "temporal-worker-pod" },
+        tenant_id: "t-465fa94f-36a6-464b-b82d-88f2bc07b03e",
+      });
+      await vi.advanceTimersByTimeAsync(
+        3 * activitiesModule.HOST_ACTION_HEARTBEAT_INTERVAL_MS,
+      );
+      expect(heartbeat.mock.calls.length).toBeGreaterThanOrEqual(3);
+
+      finish({ result_json: '{"failed_hosts":0}', ok: true });
+      await expect(step).resolves.toEqual({
+        result_json: '{"failed_hosts":0}',
+        ok: true,
+        sentence: undefined,
+      });
+      const beatsAtEnd = heartbeat.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(
+        3 * activitiesModule.HOST_ACTION_HEARTBEAT_INTERVAL_MS,
+      );
+      expect(heartbeat.mock.calls.length).toBe(beatsAtEnd);
+    } finally {
+      vi.useRealTimers();
+      activityContext.current = undefined;
+    }
+  });
+
+  it("waits for a gated action's approval by reading its outcome, heartbeating, until it is answered", async () => {
+    vi.useFakeTimers();
+    try {
+      const heartbeat = inActivity();
+      const pending = {
+        result_json: JSON.stringify({
+          approval_pending: { approval_id: "a-1", tool: "aegis.host_state.apply" },
+        }),
+        ok: false,
+        sentence: "waits",
+      };
+      const running = {
+        result_json: JSON.stringify({ approval_running: { approval_id: "a-1" } }),
+        ok: false,
+        sentence: "running",
+      };
+      runHostActionMock
+        .mockResolvedValueOnce(pending)
+        .mockResolvedValueOnce(running)
+        .mockResolvedValueOnce({ result_json: '{"failed_hosts":0}', ok: true });
+
+      const wait = activitiesModule.awaitHostActionApprovalActivity({
+        workflow_execution_id: "exec-1",
+        approval_id: "a-1",
+        tenant_id: "t-465fa94f-36a6-464b-b82d-88f2bc07b03e",
+      });
+      await vi.advanceTimersByTimeAsync(
+        3 * activitiesModule.HOST_ACTION_APPROVAL_POLL_MS,
+      );
+
+      await expect(wait).resolves.toEqual({
+        result_json: '{"failed_hosts":0}',
+        ok: true,
+        sentence: undefined,
+      });
+      expect(runHostActionMock).toHaveBeenCalledTimes(3);
+      for (const call of runHostActionMock.mock.calls) {
+        expect(call[0]).toEqual({
+          workflow_execution_id: "exec-1",
+          action: "host_action_outcome",
+          args_json: '{"approval_id":"a-1"}',
+        });
+        expect(call[1]).toBe("t-465fa94f-36a6-464b-b82d-88f2bc07b03e");
+      }
+      expect(heartbeat).toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      activityContext.current = undefined;
+    }
   });
 });
