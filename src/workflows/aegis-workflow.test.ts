@@ -252,6 +252,133 @@ describe("aegis_workflow container orchestration behavior", () => {
     expect(result.final_state).toBe("FAIL");
   });
 
+  it("ends the run failed when it ends in a terminal state that says outcome: failed", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          BUILD: {
+            kind: "ContainerRun",
+            container_run_name: "build",
+            container_run_image: "node:24",
+            container_run_command: ["npm", "test"],
+            transitions: [
+              { condition: "exit_code_zero", target: "PASSED" },
+              { condition: "exit_code_non_zero", target: "FAILED" },
+            ],
+          },
+          PASSED: {
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "passed" },
+            transitions: [],
+          },
+          FAILED: {
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "failed" },
+            outcome: "failed",
+            transitions: [],
+          },
+        },
+        "BUILD",
+      ),
+    );
+    activityMocks.executeContainerRunActivity.mockResolvedValue({
+      exit_code: 1,
+      stdout: "",
+      stderr: "3 tests failed",
+      duration_ms: 10,
+      attempts: 1,
+    });
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("failed");
+    expect(result.final_state).toBe("FAILED");
+    expect(result.error).toBe(
+      "the run ended in state 'FAILED', which says outcome: failed; state 'BUILD' before it exited 1: 3 tests failed",
+    );
+    expect(activityMocks.publishEventActivity).toHaveBeenCalledWith(
+      expect.objectContaining({ event_type: "WorkflowExecutionFailed" }),
+    );
+    expect(activityMocks.publishEventActivity).not.toHaveBeenCalledWith(
+      expect.objectContaining({ event_type: "WorkflowExecutionCompleted" }),
+    );
+    expect(activityMocks.destroyWorkspaceVolumeActivity.mock.calls.length).toBe(
+      activityMocks.createEphemeralWorkspaceActivity.mock.calls.length,
+    );
+  });
+
+  it("names only the failed state when the run starts in a terminal state that says outcome: failed", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          REFUSE: {
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "refused" },
+            outcome: "failed",
+            transitions: [],
+          },
+        },
+        "REFUSE",
+      ),
+    );
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("failed");
+    expect(result.final_state).toBe("REFUSE");
+    expect(result.error).toBe(
+      "the run ended in state 'REFUSE', which says outcome: failed",
+    );
+  });
+
+  it("still ends the run completed in a terminal state with no outcome", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          BUILD: {
+            kind: "ContainerRun",
+            container_run_name: "build",
+            container_run_image: "node:24",
+            container_run_command: ["npm", "test"],
+            transitions: [
+              { condition: "exit_code_zero", target: "PASSED" },
+              { condition: "exit_code_non_zero", target: "FAILED" },
+            ],
+          },
+          PASSED: {
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "passed" },
+            transitions: [],
+          },
+          FAILED: {
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "failed" },
+            outcome: "failed",
+            transitions: [],
+          },
+        },
+        "BUILD",
+      ),
+    );
+    activityMocks.executeContainerRunActivity.mockResolvedValue({
+      exit_code: 0,
+      stdout: "ok",
+      stderr: "",
+      duration_ms: 10,
+      attempts: 1,
+    });
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("completed");
+    expect(result.final_state).toBe("PASSED");
+  });
+
   it("supports exit_code_non_zero transition for ContainerRun outputs", async () => {
     activityMocks.fetchWorkflowDefinition.mockResolvedValue(
       baseDefinition(

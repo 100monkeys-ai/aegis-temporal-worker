@@ -805,6 +805,8 @@ export async function aegis_workflow(
   const DEFAULT_MAX_TOTAL_TRANSITIONS = 50;
 
   let currentState: string | null = definition.initial_state;
+  // The state the run ran before the current one, for a failed end's reason.
+  let previousState: string | null = null;
   let iterationCount = 0;
   const maxIterations = Math.min(
     definition.max_total_transitions ?? DEFAULT_MAX_TOTAL_TRANSITIONS,
@@ -908,6 +910,17 @@ export async function aegis_workflow(
 
       // Check Terminal
       if (!state.transitions || state.transitions.length === 0) {
+        // A terminal state that says `outcome: failed` ends the run failed:
+        // the catch below emits WorkflowExecutionFailed and frees the volume.
+        if (state.outcome === "failed") {
+          throw new Error(
+            failedOutcomeReason(
+              currentState,
+              previousState,
+              previousState === null ? undefined : blackboard[previousState],
+            ),
+          );
+        }
         // ADR-087: destroy ephemeral workspace volume on terminal state
         if (workspaceVolumeId) {
           try {
@@ -951,6 +964,7 @@ export async function aegis_workflow(
         stateOutput,
         blackboard,
       );
+      previousState = currentState;
       currentState = taken ? taken.target : null;
 
       // A taken transition's `feedback:` is rendered and put on the blackboard
@@ -2154,4 +2168,31 @@ function parseTimeout(str: string): number {
   if (u === "m") return v * 60;
   if (u === "h") return v * 3600;
   return v;
+}
+
+/** The longest tail of a failed step's stderr a failed run's reason quotes. */
+const FAILED_STEP_STDERR_TAIL = 500;
+
+/**
+ * The reason a run that ends in a terminal state saying `outcome: failed`
+ * fails with: the state, and the state before it with its exit code and the
+ * tail of its stderr when it has them.
+ */
+function failedOutcomeReason(
+  state: string,
+  previous: string | null,
+  previousOutput: unknown,
+): string {
+  const reason = `the run ended in state '${state}', which says outcome: failed`;
+  if (previous === null) return reason;
+  const out = (previousOutput ?? {}) as Record<string, any>;
+  const exitCode = out.exit_code ?? out.output?.exit_code;
+  const stderr = String(out.stderr ?? out.output?.stderr ?? out.error ?? "")
+    .trim()
+    .slice(-FAILED_STEP_STDERR_TAIL);
+  const how =
+    typeof exitCode === "number"
+      ? `exited ${exitCode}`
+      : `ended ${typeof out.status === "string" ? out.status : "as it did"}`;
+  return `${reason}; state '${previous}' before it ${how}${stderr ? `: ${stderr}` : ""}`;
 }

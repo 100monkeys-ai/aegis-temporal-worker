@@ -273,6 +273,11 @@ export interface WorkflowState {
    *  Prevents infinite retry loops in FSMs with backward transitions.
    *  Default: 5. Ceiling: 20. */
   max_state_visits?: number;
+  /**
+   * How the run ends when it ends in this terminal state; core sends it only
+   * when it is `failed`.
+   */
+  outcome?: "completed" | "failed";
 
   // Transitions
   transitions: TransitionRule[];
