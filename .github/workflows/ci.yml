@@ -33,9 +33,10 @@ jobs:
       - name: Build
         run: npm run build
 
-      # No image is built on a base pulled from Docker Hub
-      # (scripts/ci/base-images.sh, the same guard aegis-orchestrator runs).
-      - name: Base images off docker.io
+      # Every image is pulled from our registry, ghcr.io/100monkeys-ai, the
+      # mirror for a third-party one (scripts/ci/base-images.sh, the same
+      # guard aegis-orchestrator runs).
+      - name: Images from our registry
         run: scripts/ci/base-images.sh
 
   test:
@@ -67,7 +68,7 @@ jobs:
       postgres:
         # The major version production runs; pinned by the digest of the
         # multi-platform index, read from Docker Hub on 2026-09-28.
-        image: public.ecr.aws/docker/library/postgres:15-alpine@sha256:f7d23353e1b15400d22ebe31189f4d314b87a4c129cc400c8c2d8d4ca127bf81
+        image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/postgres:15-alpine@sha256:f7d23353e1b15400d22ebe31189f4d314b87a4c129cc400c8c2d8d4ca127bf81
         env:
           POSTGRES_USER: worker
           POSTGRES_DB: worker

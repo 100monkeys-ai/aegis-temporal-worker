@@ -10,11 +10,11 @@
 # declared once, in .nvmrc; src/node-version.test.ts fails if this file
 # disagrees with it, and CI's Image job fails if the built image runs
 # another Node. The digest is the multi-platform index of node:24-slim as
-# read from Docker Hub on 2026-09-28: Node 24.21.0. It is pulled from
-# public.ecr.aws/docker/library, which serves the Docker Official Images
-# with the same digests, never from docker.io, whose anonymous pulls are
-# rate limited (scripts/ci/base-images.sh refuses one).
-FROM public.ecr.aws/docker/library/node:24-slim@sha256:c86ecead9e55a5210ac1727de38a4ca840bf03dcaf34dc9749addbf383b1920c AS builder
+# read from Docker Hub on 2026-09-28: Node 24.21.0. It is pulled from our
+# mirror (100monkeys-ai/image-mirror), which serves the same digest
+# anonymously, never from docker.io or public.ecr.aws, whose anonymous pulls
+# are rate limited (scripts/ci/base-images.sh refuses both).
+FROM ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/node:24-slim@sha256:c86ecead9e55a5210ac1727de38a4ca840bf03dcaf34dc9749addbf383b1920c AS builder
 
 WORKDIR /app
 
@@ -32,7 +32,7 @@ RUN npm run build
 
 # ─── Production image ────────────────────────────────────────────────────────
 
-FROM public.ecr.aws/docker/library/node:24-slim@sha256:c86ecead9e55a5210ac1727de38a4ca840bf03dcaf34dc9749addbf383b1920c
+FROM ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/node:24-slim@sha256:c86ecead9e55a5210ac1727de38a4ca840bf03dcaf34dc9749addbf383b1920c
 
 WORKDIR /app
 
