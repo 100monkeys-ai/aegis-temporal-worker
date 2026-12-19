@@ -20,6 +20,8 @@ export interface PublishEventParams {
   responses?: string[];
   /** When a Human gate stops waiting, ISO 8601 (HumanInputRequested). */
   expires_at?: string;
+  /** The `needs` states the run never reached (WorkflowExecutionCompleted). */
+  skipped_states?: string[];
 }
 
 /**

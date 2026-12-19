@@ -279,6 +279,13 @@ export interface WorkflowState {
    */
   outcome?: "completed" | "failed";
 
+  /**
+   * The states this one needs (AEGIS ADR-015, Update of 2026-12-19): it is
+   * entered by no transition, and starts once every one of them has ended a
+   * visit other than `failed`, concurrently with the run's other branches.
+   */
+  needs?: string[];
+
   // Transitions
   transitions: TransitionRule[];
 }

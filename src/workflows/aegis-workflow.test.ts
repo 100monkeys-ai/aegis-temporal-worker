@@ -5759,3 +5759,190 @@ describe("a state's timeout bounds its step", () => {
     expect(result.output).toEqual({ response: "no", timeout: true });
   });
 });
+
+// AEGIS ADR-015, Update of 2026-12-19 (`needs`): a state that names `needs`
+// starts once every state it needs has succeeded, concurrently with the
+// other ready states; a failure no transition takes holds back its
+// dependants and fails the run naming both.
+describe("aegis_workflow needs: fan-out and fan-in", () => {
+  beforeEach(() => {
+    for (const fn of Object.values(activityMocks)) {
+      fn.mockReset();
+    }
+    for (const fn of Object.values(terminalActivityMocks)) {
+      fn.mockReset();
+    }
+    activityMocks.publishEventActivity.mockResolvedValue(undefined);
+  });
+
+  function step(
+    name: string,
+    needs?: string[],
+  ): TemporalWorkflowDefinition["states"][string] {
+    return {
+      kind: "ContainerRun",
+      container_run_name: name,
+      container_run_image: "alpine:3",
+      container_run_command: ["true"],
+      ...(needs ? { needs } : {}),
+      transitions: [],
+    };
+  }
+
+  /** Lets every other ready promise of the run move before this one ends. */
+  async function yieldTurns(): Promise<void> {
+    for (let i = 0; i < 200; i++) await Promise.resolve();
+  }
+
+  /** Records each step's start and end; `exit` names the steps that exit 1. */
+  function recordSteps(exit: Record<string, number> = {}) {
+    const log: string[] = [];
+    const running = new Set<string>();
+    const overlaps: Array<[string, string[]]> = [];
+    activityMocks.executeContainerRunActivity.mockImplementation(
+      async (params: { name: string }) => {
+        log.push(`start ${params.name}`);
+        running.add(params.name);
+        await yieldTurns();
+        overlaps.push([
+          params.name,
+          [...running].filter((other) => other !== params.name),
+        ]);
+        running.delete(params.name);
+        log.push(`end ${params.name}`);
+        const code = exit[params.name] ?? 0;
+        return {
+          exit_code: code,
+          stdout: "",
+          stderr: code === 0 ? "" : `${params.name} failed`,
+          duration_ms: 1,
+          attempts: 1,
+        };
+      },
+    );
+    return { log, overlaps };
+  }
+
+  function eventsOf(type: string): any[] {
+    return activityMocks.publishEventActivity.mock.calls
+      .map((call) => call[0])
+      .filter((event) => event.event_type === type);
+  }
+
+  const DIAMOND = {
+    A: step("A"),
+    B: step("B", ["A"]),
+    C: step("C", ["A"]),
+    D: step("D", ["B", "C"]),
+  };
+
+  it("starts B and C together after A, and D only after both", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(DIAMOND, "A"),
+    );
+    const { log, overlaps } = recordSteps();
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("completed");
+    expect(log.indexOf("end A")).toBeLessThan(log.indexOf("start B"));
+    expect(log.indexOf("end A")).toBeLessThan(log.indexOf("start C"));
+    // B and C ran at the same time.
+    expect(overlaps.find(([name]) => name === "B")?.[1]).toContain("C");
+    // D started after both had ended.
+    expect(log.indexOf("start D")).toBeGreaterThan(log.indexOf("end B"));
+    expect(log.indexOf("start D")).toBeGreaterThan(log.indexOf("end C"));
+    expect(result.final_state).toBe("D");
+    expect(
+      eventsOf("WorkflowStateEntered").map((e) => e.state_name).sort(),
+    ).toEqual(["A", "B", "C", "D"]);
+    expect(eventsOf("WorkflowExecutionCompleted")).toHaveLength(1);
+  });
+
+  it("never starts D when C fails, and fails the run naming C and D", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(DIAMOND, "A"),
+    );
+    const { log } = recordSteps({ C: 1 });
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("failed");
+    expect(log).toContain("end B");
+    expect(log).not.toContain("start D");
+    expect(result.error).toContain("C");
+    expect(result.error).toContain("held back: D");
+    const failed = eventsOf("WorkflowExecutionFailed");
+    expect(failed).toHaveLength(1);
+    expect(failed[0].error).toContain("held back: D");
+    expect(eventsOf("WorkflowExecutionCompleted")).toHaveLength(0);
+  });
+
+  it("reports a needs state the run never reached as skipped", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          A: {
+            ...step("A"),
+            transitions: [{ condition: "on_failure", target: "REPAIR" }],
+          },
+          REPAIR: step("REPAIR"),
+          AFTER_REPAIR: step("AFTER_REPAIR", ["REPAIR"]),
+        },
+        "A",
+      ),
+    );
+    const { log } = recordSteps();
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("completed");
+    expect(log).not.toContain("start AFTER_REPAIR");
+    const completed = eventsOf("WorkflowExecutionCompleted");
+    expect(completed).toHaveLength(1);
+    expect(completed[0].skipped_states).toEqual(["AFTER_REPAIR"]);
+  });
+
+  it("does not hold back a state that does not depend on the failure", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          A: step("A"),
+          LINT: step("LINT", ["A"]),
+          TEST: step("TEST", ["A"]),
+          AFTER_TEST: step("AFTER_TEST", ["TEST"]),
+        },
+        "A",
+      ),
+    );
+    const { log } = recordSteps({ LINT: 1 });
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("failed");
+    expect(log).toContain("end AFTER_TEST");
+    expect(result.error).toContain("LINT");
+    expect(result.error).not.toContain("held back");
+  });
+
+  it("sends a definition without needs through one branch, as before", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          A: { ...step("A"), transitions: [{ condition: "always", target: "B" }] },
+          B: step("B"),
+        },
+        "A",
+      ),
+    );
+    recordSteps();
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("completed");
+    expect(result.final_state).toBe("B");
+    expect(eventsOf("WorkflowExecutionCompleted")[0].skipped_states).toBe(
+      undefined,
+    );
+  });
+});

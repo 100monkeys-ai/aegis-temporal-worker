@@ -23,6 +23,7 @@ import type {
   HumanSignal,
   RunHostActionResponse,
   ContainerResources,
+  TemporalWorkflowDefinition,
 } from "../types.js";
 import * as activities from "../activities/index.js";
 
@@ -993,9 +994,9 @@ export async function aegis_workflow(
   const DEFAULT_MAX_STATE_VISITS = 5;
   const DEFAULT_MAX_TOTAL_TRANSITIONS = 50;
 
-  let currentState: string | null = definition.initial_state;
-  // The state the run ran before the current one, for a failed end's reason.
-  let previousState: string | null = null;
+  // Every state entered on any branch counts against the run's transition
+  // limit, and every visit of a state on any branch against its visit limit
+  // (AEGIS ADR-015, Update of 2026-12-19, `needs`, item 4).
   let iterationCount = 0;
   const maxIterations = Math.min(
     definition.max_total_transitions ?? DEFAULT_MAX_TOTAL_TRANSITIONS,
@@ -1003,261 +1004,264 @@ export async function aegis_workflow(
   );
   const stateVisitCounts: Record<string, number> = {};
 
-  while (currentState !== null && iterationCount < maxIterations) {
-    iterationCount++;
-    const state = definition.states[currentState];
+  // `needs` (AEGIS ADR-015, Update of 2026-12-19): the initial state's path
+  // is one branch, and each state that names `needs` starts a branch of its
+  // own once every state it needs has ended a visit other than `failed`.
+  const needsStates = Object.entries(definition.states).filter(
+    ([, s]) => Array.isArray(s.needs) && s.needs.length > 0,
+  );
+  const succeededStates = new Set<string>();
+  const startedNeedsStates = new Set<string>();
+  // The states whose failure no transition took, in the order they failed.
+  const unroutedFailures: string[] = [];
 
-    if (!state) {
-      const err = `State "${currentState}" not found in definition`;
-      await emit("WorkflowExecutionFailed", { error: err });
-      throw new Error(err);
-    }
+  /** How one branch ended. */
+  type BranchEnd =
+    | { kind: "ended"; state: string | null; output: any }
+    | { kind: "failed"; state: string | null; result: WorkflowResult };
+  /** The branch that ended last; its end is the run's when nothing failed. */
+  let lastEnd: BranchEnd | null = null;
+  /** The first branch that failed; its failure is the run's. */
+  let firstFailure: Extract<BranchEnd, { kind: "failed" }> | null = null;
+  const branches: Promise<void>[] = [];
 
-    // Track state visits
-    stateVisitCounts[currentState] = (stateVisitCounts[currentState] || 0) + 1;
-    const effectiveMaxVisits = Math.min(
-      state.max_state_visits ?? DEFAULT_MAX_STATE_VISITS,
-      20,
-    );
-
-    // Check per-state visit limit
-    if (stateVisitCounts[currentState] > effectiveMaxVisits) {
-      await emit("WorkflowStateVisitLimitExceeded", {
-        state_name: currentState,
-        max_visits: effectiveMaxVisits,
-        actual_visits: stateVisitCounts[currentState] - 1,
-      });
-      // ADR-087: destroy ephemeral workspace volume on state visit limit exceeded
-      if (workspaceVolumeId) {
-        try {
-          await workspaceActivities.destroyWorkspaceVolumeActivity({
-            volume_id: workspaceVolumeId,
-            execution_id: executionId,
-            tenant_id: resolvedTenantId,
-          });
-        } catch (err) {
-          workflow.log.warn(
-            "Failed to destroy workspace volume; TTL will clean up",
-            { error: String(err), volume_id: workspaceVolumeId },
-          );
-        }
-      }
-      // The visit-limit event is informational; WorkflowExecutionFailed is the
-      // terminal event the orchestrator ends the execution's record on.
-      const visitLimitError = `State "${currentState}" exceeded max_state_visits limit of ${effectiveMaxVisits}`;
-      await emit("WorkflowExecutionFailed", {
-        error: visitLimitError,
-        final_blackboard: blackboard,
-      });
-      return {
-        status: "failed" as const,
-        output: {
-          error: visitLimitError,
-        },
-        iterations: iterationCount,
-        final_state: currentState,
-        blackboard,
-      };
-    }
-
+  // A run has one humanInput signal, so Human gates on concurrent branches
+  // open one at a time (item 7).
+  let gateTail: Promise<void> = Promise.resolve();
+  const oneGateAtATime = async <T>(open: () => Promise<T>): Promise<T> => {
+    const previous = gateTail;
+    let release!: () => void;
+    gateTail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await previous;
     try {
-      await emit("WorkflowStateEntered", { state_name: currentState });
+      return await open();
+    } finally {
+      release();
+    }
+  };
 
-      // Execute State
-      const stateName = currentState;
-      const stateOutput = await runWithinStateTimeout(
-        state,
-        stateName,
-        (bound) =>
-          executeState(
-            state,
-            stateName,
+  const startReadyStates = () => {
+    for (const [name, s] of needsStates) {
+      if (startedNeedsStates.has(name)) continue;
+      if (!(s.needs ?? []).every((needed) => succeededStates.has(needed))) {
+        continue;
+      }
+      startedNeedsStates.add(name);
+      branches.push(runBranch(name));
+    }
+  };
+
+  const runBranch = async (start: string): Promise<void> => {
+    const end = await followBranch(start);
+    lastEnd = end;
+    if (end.kind === "failed" && firstFailure === null) firstFailure = end;
+  };
+
+  const followBranch = async (start: string): Promise<BranchEnd> => {
+    let currentState: string | null = start;
+    // The state the branch ran before the current one, for a failed end's reason.
+    let previousState: string | null = null;
+
+    for (;;) {
+      if (iterationCount >= maxIterations) {
+        const err = "Max iterations exceeded";
+        return {
+          kind: "failed",
+          state: currentState,
+          result: {
+            status: "failed",
+            error: err,
+            iterations: iterationCount,
+            final_state: currentState ?? undefined,
             blackboard,
-            emit,
-            executionId,
-            humanSignal,
-            Object.keys(definition.states),
-            bound,
-            security_context_name,
-          ),
-      );
+          },
+        };
+      }
+      iterationCount++;
+      const stateName: string = currentState;
+      const state = definition.states[stateName];
 
-      await emit("WorkflowStateExited", {
-        state_name: currentState,
-        output: stateOutput,
-      });
-
-      // Update Blackboard — state handlers already return structured objects
-      // with `status` at root and `output` nested, so store directly.
-      blackboard[currentState] = stateOutput;
-
-      // A Human state's answer is the blackboard's `human`, so a transition's
-      // `feedback:` and every later state read `{{human.response}}` and
-      // `{{human.feedback}}`.
-      if (state.kind === "Human") {
-        blackboard.human = {
-          response: stateOutput.response,
-          feedback:
-            typeof stateOutput.feedback === "string"
-              ? stateOutput.feedback
-              : "",
+      if (!state) {
+        const err = `State "${stateName}" not found in definition`;
+        return {
+          kind: "failed",
+          state: stateName,
+          result: {
+            status: "failed",
+            error: err,
+            iterations: iterationCount,
+            final_state: stateName,
+            blackboard,
+          },
         };
       }
 
-      // Check Terminal
-      if (!state.transitions || state.transitions.length === 0) {
-        // A terminal state that says `outcome: failed` ends the run failed:
-        // the catch below emits WorkflowExecutionFailed and frees the volume.
-        if (state.outcome === "failed") {
-          throw new Error(
-            failedOutcomeReason(
-              currentState,
-              previousState,
-              previousState === null ? undefined : blackboard[previousState],
+      // Track state visits
+      stateVisitCounts[stateName] = (stateVisitCounts[stateName] || 0) + 1;
+      const effectiveMaxVisits = Math.min(
+        state.max_state_visits ?? DEFAULT_MAX_STATE_VISITS,
+        20,
+      );
+
+      // Check per-state visit limit
+      if (stateVisitCounts[stateName] > effectiveMaxVisits) {
+        await emit("WorkflowStateVisitLimitExceeded", {
+          state_name: stateName,
+          max_visits: effectiveMaxVisits,
+          actual_visits: stateVisitCounts[stateName] - 1,
+        });
+        // The visit-limit event is informational; WorkflowExecutionFailed is
+        // the terminal event the orchestrator ends the execution's record on.
+        const visitLimitError = `State "${stateName}" exceeded max_state_visits limit of ${effectiveMaxVisits}`;
+        return {
+          kind: "failed",
+          state: stateName,
+          result: {
+            status: "failed" as const,
+            output: {
+              error: visitLimitError,
+            },
+            iterations: iterationCount,
+            final_state: stateName,
+            blackboard,
+          },
+        };
+      }
+
+      try {
+        const enterAndRun = async () => {
+          await emit("WorkflowStateEntered", { state_name: stateName });
+          return await runWithinStateTimeout(state, stateName, (bound) =>
+            executeState(
+              state,
+              stateName,
+              blackboard,
+              emit,
+              executionId,
+              humanSignal,
+              Object.keys(definition.states),
+              bound,
+              security_context_name,
             ),
           );
+        };
+        // Execute State
+        const stateOutput =
+          state.kind === "Human"
+            ? await oneGateAtATime(enterAndRun)
+            : await enterAndRun();
+
+        await emit("WorkflowStateExited", {
+          state_name: stateName,
+          output: stateOutput,
+        });
+
+        // Update Blackboard — state handlers already return structured objects
+        // with `status` at root and `output` nested, so store directly.
+        blackboard[stateName] = stateOutput;
+
+        // A Human state's answer is the blackboard's `human`, so a transition's
+        // `feedback:` and every later state read `{{human.response}}` and
+        // `{{human.feedback}}`.
+        if (state.kind === "Human") {
+          blackboard.human = {
+            response: stateOutput.response,
+            feedback:
+              typeof stateOutput.feedback === "string"
+                ? stateOutput.feedback
+                : "",
+          };
         }
-        // A failed step ends the run failed unless a transition takes its
-        // failure, and a terminal state has none to take it (AEGIS ADR-015,
-        // Update of 2026-12-19, item 4). The catch below emits
-        // WorkflowExecutionFailed and frees the volume.
-        if (stateOutput?.status === "failed") {
-          throw new Error(unroutedFailureReason(currentState, stateOutput));
+
+        // A visit that did not fail satisfies the states that need this one.
+        if (stateOutput?.status !== "failed") {
+          succeededStates.add(stateName);
+          startReadyStates();
         }
-        // ADR-087: destroy ephemeral workspace volume on terminal state
-        if (workspaceVolumeId) {
-          try {
-            await workspaceActivities.destroyWorkspaceVolumeActivity({
-              volume_id: workspaceVolumeId,
-              execution_id: executionId,
-              tenant_id: resolvedTenantId,
-            });
-          } catch (err) {
-            workflow.log.warn(
-              "Failed to destroy workspace volume; TTL will clean up",
-              { error: String(err), volume_id: workspaceVolumeId },
+
+        // Check Terminal
+        if (!state.transitions || state.transitions.length === 0) {
+          // A terminal state that says `outcome: failed` ends the run failed.
+          if (state.outcome === "failed") {
+            throw new Error(
+              failedOutcomeReason(
+                stateName,
+                previousState,
+                previousState === null ? undefined : blackboard[previousState],
+              ),
             );
           }
-        }
-        const finalOutput1 = definition.output_template
-          ? evaluateOutputTemplate(
-              definition.output_template,
-              definition.output_schema,
-              blackboard,
-            )
-          : undefined;
-        await emit("WorkflowExecutionCompleted", {
-          final_blackboard: blackboard,
-          final_output: finalOutput1,
-        });
-        return {
-          status: "completed",
-          output: stateOutput,
-          iterations: iterationCount,
-          final_state: currentState,
-          blackboard,
-          final_output: finalOutput1,
-        };
-      }
-
-      // Transition
-      const taken = await evaluateTransitions(
-        currentState,
-        state.transitions,
-        stateOutput,
-        blackboard,
-      );
-      // A failed step none of whose transitions matched ends the run failed,
-      // as a terminal one does above.
-      if (!taken && stateOutput?.status === "failed") {
-        throw new Error(unroutedFailureReason(currentState, stateOutput));
-      }
-      previousState = currentState;
-      currentState = taken ? taken.target : null;
-
-      // A taken transition's `feedback:` is rendered and put on the blackboard
-      // as `human.feedback`, which the entered state's input reads as it reads
-      // a prior state's output.
-      if (taken && typeof taken.feedback === "string") {
-        const human =
-          blackboard.human && typeof blackboard.human === "object"
-            ? blackboard.human
-            : {};
-        blackboard.human = {
-          ...human,
-          feedback: renderTemplate(taken.feedback, blackboard),
-        };
-      }
-
-      if (currentState === null) {
-        // ADR-087: destroy ephemeral workspace volume on terminal state
-        if (workspaceVolumeId) {
-          try {
-            await workspaceActivities.destroyWorkspaceVolumeActivity({
-              volume_id: workspaceVolumeId,
-              execution_id: executionId,
-              tenant_id: resolvedTenantId,
-            });
-          } catch (err) {
-            workflow.log.warn(
-              "Failed to destroy workspace volume; TTL will clean up",
-              { error: String(err), volume_id: workspaceVolumeId },
-            );
+          // A failed step ends the run failed unless a transition takes its
+          // failure, and a terminal state has none to take it (AEGIS ADR-015,
+          // Update of 2026-12-19, item 4).
+          if (stateOutput?.status === "failed") {
+            unroutedFailures.push(stateName);
+            throw new Error(unroutedFailureReason(stateName, stateOutput));
           }
+          return { kind: "ended", state: stateName, output: stateOutput };
         }
-        const finalOutput2 = definition.output_template
-          ? evaluateOutputTemplate(
-              definition.output_template,
-              definition.output_schema,
-              blackboard,
-            )
-          : undefined;
-        await emit("WorkflowExecutionCompleted", {
-          final_blackboard: blackboard,
-          final_output: finalOutput2,
-        });
-        return {
-          status: "completed",
-          output: stateOutput,
-          iterations: iterationCount,
-          final_state: currentState ?? undefined,
+
+        // Transition
+        const taken = await evaluateTransitions(
+          stateName,
+          state.transitions,
+          stateOutput,
           blackboard,
-          final_output: finalOutput2,
+        );
+        // A failed step none of whose transitions matched ends the run failed,
+        // as a terminal one does above.
+        if (!taken && stateOutput?.status === "failed") {
+          unroutedFailures.push(stateName);
+          throw new Error(unroutedFailureReason(stateName, stateOutput));
+        }
+        previousState = stateName;
+        currentState = taken ? taken.target : null;
+
+        // A taken transition's `feedback:` is rendered and put on the blackboard
+        // as `human.feedback`, which the entered state's input reads as it reads
+        // a prior state's output.
+        if (taken && typeof taken.feedback === "string") {
+          const human =
+            blackboard.human && typeof blackboard.human === "object"
+              ? blackboard.human
+              : {};
+          blackboard.human = {
+            ...human,
+            feedback: renderTemplate(taken.feedback, blackboard),
+          };
+        }
+
+        if (currentState === null) {
+          return { kind: "ended", state: null, output: stateOutput };
+        }
+      } catch (error) {
+        const errMsg = error instanceof Error ? error.message : String(error);
+        return {
+          kind: "failed",
+          state: stateName,
+          result: {
+            status: "failed",
+            error: errMsg,
+            iterations: iterationCount,
+            final_state: stateName,
+            blackboard,
+          },
         };
       }
-    } catch (error) {
-      const errMsg = error instanceof Error ? error.message : String(error);
-      // ADR-087: destroy ephemeral workspace volume on failure
-      if (workspaceVolumeId) {
-        try {
-          await workspaceActivities.destroyWorkspaceVolumeActivity({
-            volume_id: workspaceVolumeId,
-            execution_id: executionId,
-            tenant_id: resolvedTenantId,
-          });
-        } catch (cleanupErr) {
-          workflow.log.warn(
-            "Failed to destroy workspace volume; TTL will clean up",
-            { error: String(cleanupErr), volume_id: workspaceVolumeId },
-          );
-        }
-      }
-      await emit("WorkflowExecutionFailed", {
-        error: errMsg,
-        final_blackboard: blackboard,
-      });
-      return {
-        status: "failed",
-        error: errMsg,
-        iterations: iterationCount,
-        final_state: currentState ?? undefined,
-        blackboard,
-      };
     }
+  };
+
+  // Every branch runs to its end, and a branch may start others as it goes.
+  branches.push(runBranch(definition.initial_state));
+  for (let awaited = 0; awaited < branches.length; ) {
+    const upTo = branches.length;
+    await Promise.all(branches.slice(awaited, upTo));
+    awaited = upTo;
   }
 
-  const err = "Max iterations exceeded";
-  // ADR-087: destroy ephemeral workspace volume on max iterations exceeded
+  // ADR-087: destroy ephemeral workspace volume once the run has ended
   if (workspaceVolumeId) {
     try {
       await workspaceActivities.destroyWorkspaceVolumeActivity({
@@ -1265,24 +1269,86 @@ export async function aegis_workflow(
         execution_id: executionId,
         tenant_id: resolvedTenantId,
       });
-    } catch (cleanupErr) {
+    } catch (err) {
       workflow.log.warn(
         "Failed to destroy workspace volume; TTL will clean up",
-        { error: String(cleanupErr), volume_id: workspaceVolumeId },
+        { error: String(err), volume_id: workspaceVolumeId },
       );
     }
   }
-  await emit("WorkflowExecutionFailed", {
-    error: err,
+
+  // The needs states that never started: held back by a failure no
+  // transition took, or skipped (item 5).
+  const notStarted = needsStates
+    .map(([name]) => name)
+    .filter((name) => !startedNeedsStates.has(name));
+  const heldBack = notStarted.filter((name) =>
+    dependsOnAny(definition, name, unroutedFailures),
+  );
+  const skipped = notStarted.filter((name) => !heldBack.includes(name));
+
+  const failure = firstFailure as Extract<BranchEnd, { kind: "failed" }> | null;
+  if (failure !== null) {
+    const result = failure.result;
+    const reason = result.error ?? result.output?.error;
+    const named =
+      heldBack.length > 0 ? `${reason} (held back: ${heldBack.join(", ")})` : reason;
+    await emit("WorkflowExecutionFailed", {
+      error: named,
+      final_blackboard: blackboard,
+    });
+    if (result.error !== undefined) {
+      return { ...result, error: named, iterations: iterationCount };
+    }
+    return {
+      ...result,
+      output: { ...result.output, error: named },
+      iterations: iterationCount,
+    };
+  }
+
+  const end = lastEnd as Extract<BranchEnd, { kind: "ended" }> | null;
+  const finalOutput = definition.output_template
+    ? evaluateOutputTemplate(
+        definition.output_template,
+        definition.output_schema,
+        blackboard,
+      )
+    : undefined;
+  await emit("WorkflowExecutionCompleted", {
     final_blackboard: blackboard,
+    final_output: finalOutput,
+    ...(skipped.length > 0 ? { skipped_states: skipped } : {}),
   });
   return {
-    status: "failed",
-    error: err,
+    status: "completed",
+    output: end?.output,
     iterations: iterationCount,
-    final_state: currentState ?? undefined,
+    final_state: end?.state ?? undefined,
     blackboard,
+    final_output: finalOutput,
   };
+}
+
+/**
+ * Whether `state` needs, directly or through the states it needs, any of
+ * `failed` (AEGIS ADR-015, Update of 2026-12-19, `needs`, item 5).
+ */
+function dependsOnAny(
+  definition: TemporalWorkflowDefinition,
+  state: string,
+  failed: readonly string[],
+): boolean {
+  const seen = new Set<string>();
+  const pending = [...(definition.states[state]?.needs ?? [])];
+  while (pending.length > 0) {
+    const next = pending.pop() as string;
+    if (failed.includes(next)) return true;
+    if (seen.has(next)) continue;
+    seen.add(next);
+    pending.push(...(definition.states[next]?.needs ?? []));
+  }
+  return false;
 }
 
 // ----------------------------------------------------------------------------
