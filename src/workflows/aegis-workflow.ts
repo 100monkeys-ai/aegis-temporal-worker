@@ -1117,6 +1117,13 @@ export async function aegis_workflow(
             ),
           );
         }
+        // A failed step ends the run failed unless a transition takes its
+        // failure, and a terminal state has none to take it (AEGIS ADR-015,
+        // Update of 2026-12-19, item 4). The catch below emits
+        // WorkflowExecutionFailed and frees the volume.
+        if (stateOutput?.status === "failed") {
+          throw new Error(unroutedFailureReason(currentState, stateOutput));
+        }
         // ADR-087: destroy ephemeral workspace volume on terminal state
         if (workspaceVolumeId) {
           try {
@@ -1160,6 +1167,11 @@ export async function aegis_workflow(
         stateOutput,
         blackboard,
       );
+      // A failed step none of whose transitions matched ends the run failed,
+      // as a terminal one does above.
+      if (!taken && stateOutput?.status === "failed") {
+        throw new Error(unroutedFailureReason(currentState, stateOutput));
+      }
       previousState = currentState;
       currentState = taken ? taken.target : null;
 
@@ -2425,6 +2437,36 @@ function parseTimeout(str: string): number {
 
 /** The longest tail of a failed step's stderr a failed run's reason quotes. */
 const FAILED_STEP_STDERR_TAIL = 500;
+
+/**
+ * The reason a run fails with when a step failed and no transition took its
+ * failure: the state, and how it failed — its exit code, or each failed step
+ * of a ParallelContainerRun with its exit code, and the tail of the stderr,
+ * or the step's error.
+ */
+function unroutedFailureReason(state: string, output: unknown): string {
+  const reason = `state '${state}' failed and no transition took its failure`;
+  const out = (output ?? {}) as Record<string, any>;
+  const tail = (text: unknown) =>
+    String(text ?? "")
+      .trim()
+      .slice(-FAILED_STEP_STDERR_TAIL);
+  if (Array.isArray(out.results)) {
+    const failed = (out.results as Array<Record<string, any>>)
+      .filter((r) => typeof r.exit_code === "number" && r.exit_code !== 0)
+      .map((r) => {
+        const stderr = tail(r.stderr);
+        return `step '${r.name}' exited ${r.exit_code}${stderr ? `: ${stderr}` : ""}`;
+      });
+    return failed.length > 0 ? `${reason}: ${failed.join("; ")}` : reason;
+  }
+  const exitCode = out.exit_code ?? out.output?.exit_code;
+  const detail = tail(out.stderr ?? out.output?.stderr ?? out.error);
+  if (typeof exitCode === "number") {
+    return `${reason}: it exited ${exitCode}${detail ? `: ${detail}` : ""}`;
+  }
+  return detail ? `${reason}: ${detail}` : reason;
+}
 
 /**
  * The reason a run that ends in a terminal state saying `outcome: failed`

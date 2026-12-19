@@ -1145,6 +1145,230 @@ describe("aegis_workflow container orchestration behavior", () => {
     expect(result.final_state).toBe("FAIL");
     expect(result.blackboard?.TEST?.status).toBe("failed");
   });
+
+  // ITEM-737: a failed step whose failure no transition takes ends the run
+  // failed (AEGIS ADR-015, Update of 2026-12-19, item 4: "a state that
+  // declares none fails the run ... as any failed step does"; ADR-050 maps a
+  // non-zero exit to failure), so a pipeline or schedule reads the run's
+  // conclusion, not a "completed" over a step that exited 1.
+  it("ends the run failed when its only ContainerRun exits non-zero in a terminal state", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          PROBE: {
+            kind: "ContainerRun",
+            container_run_name: "probe",
+            container_run_image: "curlimages/curl:8",
+            container_run_command: ["curl", "-fsS", "https://example.com"],
+            transitions: [],
+          },
+        },
+        "PROBE",
+      ),
+    );
+    activityMocks.executeContainerRunActivity.mockResolvedValue({
+      exit_code: 1,
+      stdout: "",
+      stderr: "curl: (6) Could not resolve host: example.com",
+      duration_ms: 10,
+      attempts: 1,
+    });
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("failed");
+    expect(result.final_state).toBe("PROBE");
+    expect(result.error).toBe(
+      "state 'PROBE' failed and no transition took its failure: it exited 1: curl: (6) Could not resolve host: example.com",
+    );
+    expect(result.blackboard?.PROBE?.status).toBe("failed");
+    expect(activityMocks.publishEventActivity).toHaveBeenCalledWith(
+      expect.objectContaining({ event_type: "WorkflowExecutionFailed" }),
+    );
+    expect(activityMocks.publishEventActivity).not.toHaveBeenCalledWith(
+      expect.objectContaining({ event_type: "WorkflowExecutionCompleted" }),
+    );
+  });
+
+  it("ends the run failed when a failed ContainerRun matches none of its transitions", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          BUILD: {
+            kind: "ContainerRun",
+            container_run_name: "build",
+            container_run_image: "rust:1.75",
+            container_run_command: ["cargo", "build"],
+            transitions: [{ condition: "exit_code_zero", target: "DEPLOY" }],
+          },
+          DEPLOY: {
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "deployed" },
+            transitions: [],
+          },
+        },
+        "BUILD",
+      ),
+    );
+    activityMocks.executeContainerRunActivity.mockResolvedValue({
+      exit_code: 101,
+      stdout: "",
+      stderr: "error[E0308]: mismatched types",
+      duration_ms: 10,
+      attempts: 1,
+    });
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("failed");
+    expect(result.error).toBe(
+      "state 'BUILD' failed and no transition took its failure: it exited 101: error[E0308]: mismatched types",
+    );
+    expect(activityMocks.publishEventActivity).not.toHaveBeenCalledWith(
+      expect.objectContaining({ event_type: "WorkflowExecutionCompleted" }),
+    );
+  });
+
+  it("ends the run failed when a terminal ParallelContainerRun fails its completion", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          TEST: {
+            kind: "ParallelContainerRun",
+            parallel_container_steps: [
+              { name: "unit", image: "rust:1.75", command: ["cargo", "test"] },
+              {
+                name: "lint",
+                image: "rust:1.75",
+                command: ["cargo", "clippy"],
+              },
+            ],
+            parallel_container_completion: "all_succeed",
+            transitions: [],
+          },
+        },
+        "TEST",
+      ),
+    );
+    activityMocks.executeParallelContainerRunActivity.mockResolvedValue({
+      overall_success: false,
+      completion: "all_succeed",
+      succeeded: 1,
+      failed: 1,
+      results: [
+        {
+          name: "unit",
+          exit_code: 0,
+          stdout: "ok",
+          stderr: "",
+          duration_ms: 12,
+        },
+        {
+          name: "lint",
+          exit_code: 2,
+          stdout: "",
+          stderr: "lint fail",
+          duration_ms: 8,
+        },
+      ],
+    });
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("failed");
+    expect(result.final_state).toBe("TEST");
+    expect(result.error).toBe(
+      "state 'TEST' failed and no transition took its failure: step 'lint' exited 2: lint fail",
+    );
+    expect(activityMocks.publishEventActivity).toHaveBeenCalledWith(
+      expect.objectContaining({ event_type: "WorkflowExecutionFailed" }),
+    );
+    expect(activityMocks.publishEventActivity).not.toHaveBeenCalledWith(
+      expect.objectContaining({ event_type: "WorkflowExecutionCompleted" }),
+    );
+  });
+
+  it("still ends the run completed when a failed ContainerRun's on_failure transition is taken", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          BUILD: {
+            kind: "ContainerRun",
+            container_run_name: "build",
+            container_run_image: "rust:1.75",
+            container_run_command: ["cargo", "build"],
+            transitions: [{ condition: "on_failure", target: "NOTIFY" }],
+          },
+          NOTIFY: {
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "build failed" },
+            transitions: [],
+          },
+        },
+        "BUILD",
+      ),
+    );
+    activityMocks.executeContainerRunActivity.mockResolvedValue({
+      exit_code: 2,
+      stdout: "",
+      stderr: "compile failed",
+      duration_ms: 10,
+      attempts: 1,
+    });
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("completed");
+    expect(result.final_state).toBe("NOTIFY");
+    expect(result.blackboard?.BUILD?.status).toBe("failed");
+  });
+
+  it("still ends the run completed when a failed ParallelContainerRun's on_failure transition is taken", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          TEST: {
+            kind: "ParallelContainerRun",
+            parallel_container_steps: [
+              { name: "unit", image: "rust:1.75", command: ["cargo", "test"] },
+            ],
+            parallel_container_completion: "all_succeed",
+            transitions: [{ condition: "on_failure", target: "NOTIFY" }],
+          },
+          NOTIFY: {
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "tests failed" },
+            transitions: [],
+          },
+        },
+        "TEST",
+      ),
+    );
+    activityMocks.executeParallelContainerRunActivity.mockResolvedValue({
+      overall_success: false,
+      completion: "all_succeed",
+      succeeded: 0,
+      failed: 1,
+      results: [
+        {
+          name: "unit",
+          exit_code: 1,
+          stdout: "",
+          stderr: "1 failed",
+          duration_ms: 12,
+        },
+      ],
+    });
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("completed");
+    expect(result.final_state).toBe("NOTIFY");
+    expect(result.blackboard?.TEST?.status).toBe("failed");
+  });
 });
 
 describe("INTENT_INPUTS env var precedence regression", () => {
