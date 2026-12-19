@@ -96,7 +96,7 @@ Key source files:
 | `src/workflows/aegis-workflow.ts`       | Generic Interpreter Workflow             |
 | `src/activities/index.ts`               | Temporal activities (gRPC calls to Rust) |
 | `src/grpc/client.ts`                    | gRPC client for AegisRuntime service     |
-| `aegis-proto/proto/aegis_runtime.proto` | gRPC service definition (git submodule)  |
+| `vendor/aegis-proto/proto/aegis_runtime.proto` | gRPC service definition (Carbon submodule tree) |
 
 ## Contribution Workflow
 
@@ -152,18 +152,14 @@ Tests live alongside source in `src/**/*.test.ts`. Any new feature should includ
 
 ## Proto Changes
 
-`aegis-proto/proto/aegis_runtime.proto` is a git submodule pinned to [github.com/100monkeys-ai/aegis-proto](https://github.com/100monkeys-ai/aegis-proto). To update the proto:
+`vendor/aegis-proto` is a Carbon submodule tree: an entry that names `repos/aegis-proto` in Carbon Forge at a cut. Git checkouts see it as a gitlink to the proto mirror's rendered commit. To update the proto:
 
-1. Make the change in the `aegis-proto` repo and tag a new version (e.g. `v1.1.0`)
-2. In this repo, update the submodule ref to the new tag:
+1. Land the change on `repos/aegis-proto` in Carbon Forge and take a cut.
+2. In this tree, point the entry at the new cut, in a lane:
 
-   ```bash
-   cd aegis-proto
-   git fetch
-   git checkout v1.1.0
-   cd ..
-   git add aegis-proto
-   git commit -m "chore: bump aegis-proto to v1.1.0"
+   ```json
+   {"op": "upsert", "entry_path": "vendor/aegis-proto", "mode": "160000",
+    "ref": "tree:aegis-architecture/repos/aegis-proto@<cut>"}
    ```
 
 3. Update the corresponding TypeScript types in `src/types.ts`

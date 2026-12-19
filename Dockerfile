@@ -25,7 +25,7 @@ RUN npm ci
 
 # Copy source and proto
 COPY src ./src
-COPY aegis-proto ./aegis-proto
+COPY vendor/aegis-proto ./vendor/aegis-proto
 
 # Build TypeScript → dist/
 RUN npm run build
@@ -43,14 +43,14 @@ RUN npm ci --omit=dev
 # Copy compiled output from builder
 COPY --from=builder /app/dist ./dist
 
-# Copy aegis-proto submodule (needed at runtime by gRPC client)
-COPY aegis-proto ./aegis-proto
+# Copy aegis-proto, a Carbon submodule tree at vendor/aegis-proto (needed at runtime by the gRPC client)
+COPY vendor/aegis-proto ./vendor/aegis-proto
 
 # Create data directory
 RUN mkdir -p /app/data
 
 # Proto path is fixed in the container — no need for PROTO_PATH env override
-ENV PROTO_PATH=/app/aegis-proto/proto/aegis_runtime.proto
+ENV PROTO_PATH=/app/vendor/aegis-proto/proto/aegis_runtime.proto
 ENV NODE_ENV=production
 
 # HTTP registration API

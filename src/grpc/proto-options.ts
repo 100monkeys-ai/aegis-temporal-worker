@@ -8,10 +8,10 @@
 
 import type { Options } from "@grpc/proto-loader";
 
-// In Docker: /app/aegis-proto/proto/aegis_runtime.proto
-// In development (from repo root): ./aegis-proto/proto/aegis_runtime.proto
+// In Docker: /app/vendor/aegis-proto/proto/aegis_runtime.proto
+// In development (from repo root): ./vendor/aegis-proto/proto/aegis_runtime.proto
 export const PROTO_PATH =
-  process.env.PROTO_PATH || "./aegis-proto/proto/aegis_runtime.proto";
+  process.env.PROTO_PATH || "./vendor/aegis-proto/proto/aegis_runtime.proto";
 
 export const PROTO_LOADER_OPTIONS: Options = {
   keepCase: true,

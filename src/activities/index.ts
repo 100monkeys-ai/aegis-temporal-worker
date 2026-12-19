@@ -672,6 +672,7 @@ export async function runRepositoryActionActivity(params: {
   workflow_execution_id: string;
   action: RepositoryAction;
   message?: string;
+  state_name?: string;
   tenant_id?: string;
 }): Promise<RunRepositoryActionResponse> {
   logger.info(
@@ -700,6 +701,11 @@ export async function runRepositoryActionActivity(params: {
     params.message !== undefined
   ) {
     request.message = params.message;
+  }
+  // The state this step is, which the orchestrator's gate checks against the
+  // run's manifest (AEGIS ADR-164, Update of 2026-12-16, item 3).
+  if (params.state_name) {
+    request.state_name = params.state_name;
   }
 
   const response = await aegisRuntimeClient.runRepositoryAction(
@@ -737,6 +743,7 @@ export async function runHostActionActivity(params: {
   workflow_execution_id: string;
   action: string;
   args: Record<string, string>;
+  state_name?: string;
   tenant_id?: string;
 }): Promise<RunHostActionResponse> {
   logger.info(
@@ -756,6 +763,7 @@ export async function runHostActionActivity(params: {
         workflow_execution_id: params.workflow_execution_id,
         action: params.action,
         args_json: JSON.stringify(params.args),
+        ...(params.state_name ? { state_name: params.state_name } : {}),
       },
       params.tenant_id || undefined,
     );

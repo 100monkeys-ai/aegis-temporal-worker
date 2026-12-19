@@ -589,6 +589,9 @@ export interface RunRepositoryActionRequest {
    * actions, `archive_push` and `drift_report` among them.
    */
   message?: string;
+  /** The state this step is, checked by the orchestrator's gate against the
+   * run's registered manifest (AEGIS ADR-164, Update of 2026-12-16). */
+  state_name?: string;
 }
 
 /**
@@ -624,6 +627,9 @@ export interface RunHostActionRequest {
   action: string;
   /** The state's rendered arguments, as a JSON object. */
   args_json: string;
+  /** The state this step is, checked by the orchestrator's gate against the
+   * run's registered manifest (AEGIS ADR-164, Update of 2026-12-16). */
+  state_name?: string;
 }
 
 /**

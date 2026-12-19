@@ -91,7 +91,7 @@ All configuration is via environment variables. See [`.env.example`](.env.exampl
 | `HTTP_PORT`              | `3000`                                    | Worker HTTP API port                                   |
 | `METRICS_PORT`           | `9094`                                    | Prometheus `/metrics` endpoint port (separate listener from the registration API on `HTTP_PORT`) |
 | `METRICS_BIND`           | `127.0.0.1`                               | Metrics listener bind address; set to `0.0.0.0` in deployment manifests so Prometheus can scrape across the pod network |
-| `PROTO_PATH`             | `./aegis-proto/proto/aegis_runtime.proto` | Path to gRPC proto file                                |
+| `PROTO_PATH`             | `./vendor/aegis-proto/proto/aegis_runtime.proto` | Path to gRPC proto file                                |
 | `LOG_LEVEL`              | `info`                                    | Pino log level (`trace`/`debug`/`info`/`warn`/`error`) |
 | `NODE_ENV`               | `development`                             | Environment (`development`/`production`)               |
 
@@ -155,7 +155,7 @@ Health check. Returns `{ "status": "healthy", "timestamp": "..." }`.
 
 ```markdown
 aegis-temporal-worker/
-├── aegis-proto/ # git submodule: github.com/100monkeys-ai/aegis-proto
+├── vendor/aegis-proto/ # Carbon submodule tree: repos/aegis-proto in Carbon Forge
 │ └── proto/
 │ └── aegis_runtime.proto # gRPC service definition
 ├── src/
@@ -196,7 +196,7 @@ npm run test:watch    # Vitest in watch mode
 
 ## Proto File
 
-`aegis-proto/proto/aegis_runtime.proto` defines the gRPC contract between this worker and the Rust `AegisRuntime` service. It is managed in [github.com/100monkeys-ai/aegis-proto](https://github.com/100monkeys-ai/aegis-proto) as a git submodule. To update the proto, see [CONTRIBUTING.md](CONTRIBUTING.md#proto-changes).
+`vendor/aegis-proto/proto/aegis_runtime.proto` defines the gRPC contract between this worker and the Rust `AegisRuntime` service. It is vendored from `repos/aegis-proto` in Carbon Forge as a submodule tree pinned to a cut; its git mirror is [github.com/100monkeys-ai/aegis-proto](https://github.com/100monkeys-ai/aegis-proto). To update the proto, see [CONTRIBUTING.md](CONTRIBUTING.md#proto-changes).
 
 ## Contributing
 

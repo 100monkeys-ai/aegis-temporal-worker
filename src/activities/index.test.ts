@@ -1477,6 +1477,55 @@ describe("runImageGenerateActivity", () => {
   });
 });
 
+// A step names the state it is, which the orchestrator's gate checks against
+// the run's registered manifest before an `approval: unattended` decides the
+// call (AEGIS ADR-164, Update of 2026-12-16, item 3).
+describe("a step names its state", () => {
+  beforeEach(() => {
+    runRepositoryActionMock.mockReset();
+    runHostActionMock.mockReset();
+    activityContext.current = undefined;
+  });
+
+  it("sends a repository step's state as state_name", async () => {
+    runRepositoryActionMock.mockResolvedValue({ branch: "", ref: "main" });
+
+    await activitiesModule.runRepositoryActionActivity({
+      workflow_execution_id: "exec-1",
+      action: "land",
+      state_name: "LAND",
+      tenant_id: "tenant-a",
+    });
+
+    expect(runRepositoryActionMock).toHaveBeenCalledWith(
+      { workflow_execution_id: "exec-1", action: "land", state_name: "LAND" },
+      "tenant-a",
+    );
+  });
+
+  it("sends a host step's state as state_name", async () => {
+    runHostActionMock.mockResolvedValue({ result_json: "{}", ok: true });
+
+    await activitiesModule.runHostActionActivity({
+      workflow_execution_id: "exec-1",
+      action: "host_state_apply",
+      args: { name: "web" },
+      state_name: "APPLY",
+      tenant_id: "tenant-a",
+    });
+
+    expect(runHostActionMock).toHaveBeenCalledWith(
+      {
+        workflow_execution_id: "exec-1",
+        action: "host_state_apply",
+        args_json: '{"name":"web"}',
+        state_name: "APPLY",
+      },
+      "tenant-a",
+    );
+  });
+});
+
 describe("a host action heartbeats while it runs, and a gated one's approval is waited for apart from it (ADR-157 D6)", () => {
   beforeEach(() => {
     runHostActionMock.mockReset();
