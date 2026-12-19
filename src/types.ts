@@ -569,7 +569,11 @@ export type RepositoryAction =
   | "tree_cut"
   | "archive_render"
   | "archive_push"
-  | "archive_deploy_wait";
+  | "archive_deploy_wait"
+  // Carbon Forge ADR-0228 D5: an alert raised or resolved in the run's
+  // workspace, its arguments one JSON object in the message.
+  | "alert_raise"
+  | "alert_resolve";
 
 /**
  * gRPC request for RunRepositoryAction. Maps directly to proto

@@ -1242,6 +1242,12 @@ describe("runRepositoryActionActivity", () => {
       "archive_deploy_wait",
       '{"cut": "forge-pilot", "timeout_seconds": 2400, "no_run_grace_seconds": 600}',
     ],
+    // Carbon Forge ADR-0228 D5: an alert step's arguments as one JSON object.
+    [
+      "alert_raise",
+      '{"source":"aegis","severity":"high","subject":"x","dedupe_key":"k"}',
+    ],
+    ["alert_resolve", '{"source":"aegis","dedupe_key":"k"}'],
   ] as const)(
     "sends the message with '%s', in the run's tenant",
     async (action, message) => {

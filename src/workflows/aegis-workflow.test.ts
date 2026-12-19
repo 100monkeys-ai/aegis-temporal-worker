@@ -4365,6 +4365,77 @@ describe("an Action state runs the workflow's own operation", () => {
     );
   });
 
+  // Carbon Forge ADR-0228 D5: an alert raised or resolved in the run's
+  // workspace. The state's rendered arguments ride the message as one JSON
+  // object of strings, which the orchestrator reads; the alert's key comes
+  // back as `ref` and the outcome as `branch`.
+  it.each([
+    [
+      "alert_raise",
+      {
+        source: "aegis",
+        severity: "high",
+        subject: "The deploy of {{input.task}} failed",
+        dedupe_key: "deploy:main",
+        details: '{"stage": "deploy"}',
+      },
+      {
+        source: "aegis",
+        severity: "high",
+        subject: "The deploy of name the judge failed",
+        dedupe_key: "deploy:main",
+        details: '{"stage": "deploy"}',
+      },
+      "raised",
+    ],
+    [
+      "alert_resolve",
+      { source: "aegis", dedupe_key: "deploy:main" },
+      { source: "aegis", dedupe_key: "deploy:main" },
+      "resolved",
+    ],
+  ])(
+    "'%s' sends its rendered arguments to the orchestrator as one JSON message",
+    async (action, args, rendered, outcome) => {
+      activityMocks.runRepositoryActionActivity.mockResolvedValue({
+        branch: outcome,
+        ref: "ALERT-7",
+        diff: `{"result":"${outcome}"}`,
+      });
+      activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+        baseDefinition(
+          { ALERT: { kind: "Action", action, args, transitions: [] } },
+          "ALERT",
+        ),
+      );
+
+      const result = await aegis_workflow({
+        workflow_id: "wf-1",
+        input: { task: "name the judge" },
+        tenant_id: "tenant-a",
+      });
+
+      expect(activityMocks.runRepositoryActionActivity).toHaveBeenCalledWith({
+        workflow_execution_id: "exec-123",
+        action,
+        message: JSON.stringify(rendered),
+        state_name: "ALERT",
+        tenant_id: "tenant-a",
+      });
+      expect(result.status).toBe("completed");
+      expect(result.blackboard?.ALERT).toEqual({
+        status: "success",
+        exit_code: 0,
+        output: {
+          commit_sha: undefined,
+          branch: outcome,
+          ref: "ALERT-7",
+          diff: `{"result":"${outcome}"}`,
+        },
+      });
+    },
+  );
+
   it("a CUT state's args.cut reaches RunRepositoryAction as the message, and the cut and its snapshot are the output", async () => {
     activityMocks.runRepositoryActionActivity.mockResolvedValue({
       commit_sha: "snap-0001",
@@ -4967,7 +5038,7 @@ describe("an Action state runs the workflow's own operation", () => {
     expect(result.status).toBe("failed");
     expect(result.final_state).toBe("STEP");
     expect(result.error).toBe(
-      "unknown action 'repository_push'; the actions are update_blackboard, repository_diff, repository_commit, repository_land, tree_diff, tree_write, drift_report, tree_land, tree_cut, archive_render, archive_push, archive_deploy_wait, image_generate, host_state_plan, host_state_apply, edge_fleet_invoke, edge_daemon_release, http_check, tool_call, provider_state_plan, provider_state_apply, agent_create, workflow_create",
+      "unknown action 'repository_push'; the actions are update_blackboard, repository_diff, repository_commit, repository_land, tree_diff, tree_write, drift_report, tree_land, tree_cut, archive_render, archive_push, archive_deploy_wait, alert_raise, alert_resolve, image_generate, host_state_plan, host_state_apply, edge_fleet_invoke, edge_daemon_release, http_check, tool_call, provider_state_plan, provider_state_apply, agent_create, workflow_create",
     );
     expect(activityMocks.runRepositoryActionActivity).not.toHaveBeenCalled();
     expect(activityMocks.runImageGenerateActivity).not.toHaveBeenCalled();
