@@ -7,6 +7,7 @@ import {
   workflowInfo,
   uuid4,
   sleep,
+  CancellationScope,
 } from "@temporalio/workflow";
 import Handlebars from "handlebars";
 import type {
@@ -21,6 +22,7 @@ import type {
   RunRepositoryEntry,
   HumanSignal,
   RunHostActionResponse,
+  ContainerResources,
 } from "../types.js";
 import * as activities from "../activities/index.js";
 
@@ -147,12 +149,162 @@ function parallelAgentsActivity(limitSeconds: number) {
   }).executeParallelAgentsActivity;
 }
 
+/**
+ * The activities that run a ContainerRun or ParallelContainerRun state: their
+ * limit is the state's bound plus a margin, so the state's timeout, which
+ * the container's own timeout never outlasts, ends the step, not the ten
+ * minutes of the other activities.
+ */
+function containerRunActivities(boundSeconds: number) {
+  return proxyActivities<typeof activities>({
+    startToCloseTimeout: `${boundSeconds + CONTAINER_RUN_MARGIN_SECONDS} seconds`,
+    retry: {
+      maximumAttempts: 3,
+    },
+  });
+}
+
+/** The time a container step's activity is given beyond its state's bound. */
+const CONTAINER_RUN_MARGIN_SECONDS = 60;
+
+/**
+ * The bound a state's omitted `timeout` gives it at least: the default a
+ * Human state has always had, now every kind's (ADR-015, Update of
+ * 2026-12-19). Wide until p95 data on step durations exists.
+ */
+export const STATE_TIMEOUT_DEFAULT_SECONDS = 3600;
+
+/**
+ * A state's bound. A declared `timeout` is the bound, exactly. An omitted one
+ * is the larger of STATE_TIMEOUT_DEFAULT_SECONDS and the step's own limit,
+ * which the step reports once it knows it (an agent's run limit is read by an
+ * activity), so a step is never cut before its own limit.
+ */
+class StateBound {
+  readonly declared: boolean;
+  seconds: number;
+
+  constructor(timeout: string | undefined) {
+    this.declared = timeout !== undefined && timeout !== "";
+    this.seconds = this.declared
+      ? parseTimeout(timeout as string)
+      : STATE_TIMEOUT_DEFAULT_SECONDS;
+  }
+
+  /** The step's own limit, in seconds: an omitted timeout widens to it. */
+  ownLimit(seconds: number): void {
+    if (!this.declared && seconds > this.seconds) this.seconds = seconds;
+  }
+}
+
+/**
+ * A duration as the orchestrator writes and reads a container's
+ * `resources.timeout` (humantime: "30m", "1h 30m", "90s"), in whole seconds;
+ * undefined when it is not one.
+ */
+function durationSeconds(text: string | undefined): number | undefined {
+  if (typeof text !== "string" || text.trim() === "") return undefined;
+  const units: Record<string, number> = {
+    ms: 0.001,
+    msec: 0.001,
+    s: 1,
+    sec: 1,
+    secs: 1,
+    second: 1,
+    seconds: 1,
+    m: 60,
+    min: 60,
+    mins: 60,
+    minute: 60,
+    minutes: 60,
+    h: 3600,
+    hr: 3600,
+    hrs: 3600,
+    hour: 3600,
+    hours: 3600,
+    d: 86400,
+    day: 86400,
+    days: 86400,
+    w: 604800,
+    week: 604800,
+    weeks: 604800,
+  };
+  const parts = text.trim().split(/\s+/);
+  let total = 0;
+  for (const part of parts) {
+    const m = part.match(/^(\d+)([a-z]+)$/);
+    if (!m || units[m[2]] === undefined) return undefined;
+    total += parseInt(m[1], 10) * units[m[2]];
+  }
+  return Math.floor(total);
+}
+
+/**
+ * A container step's resources as sent to the orchestrator: its own timeout,
+ * or the state's bound if that is shorter or the step sets none, so the
+ * container stops when its state does.
+ */
+function containerResourcesWithin(
+  resources: ContainerResources | undefined,
+  boundSeconds: number,
+): ContainerResources {
+  const own = durationSeconds(resources?.timeout);
+  const seconds =
+    own === undefined ? boundSeconds : Math.min(own, boundSeconds);
+  return { ...(resources ?? {}), timeout: `${seconds}s` };
+}
+
+/**
+ * Runs a state's step within its bound (ADR-015, Update of 2026-12-19). A
+ * step still running at its bound is cancelled, its activities and child
+ * workflow with it, and fails with "State <NAME> timed out after <N> s": the
+ * run takes the state's on_failure transition if it declares one, and
+ * otherwise fails. A Human state is bounded by its own wait, whose timeout
+ * answers its default_response.
+ */
+async function runWithinStateTimeout(
+  state: WorkflowState,
+  stateName: string,
+  step: (bound: StateBound) => Promise<any>,
+): Promise<any> {
+  const bound = new StateBound(state.timeout);
+  if (state.kind === "Human") return await step(bound);
+
+  const startedAt = Date.now();
+  const scope = new CancellationScope();
+  let settled = false;
+  const outcome = scope.run(() => step(bound));
+  outcome.then(
+    () => {
+      settled = true;
+    },
+    () => {
+      settled = true;
+    },
+  );
+  for (;;) {
+    if (settled) return await outcome;
+    const seconds = bound.seconds;
+    const remainingMs = startedAt + seconds * 1000 - Date.now();
+    if (remainingMs <= 0) break;
+    // Wakes when the step ends, when an omitted timeout widens to the step's
+    // own limit, or at the bound.
+    await condition(() => settled || bound.seconds !== seconds, remainingMs);
+  }
+  if (settled) return await outcome;
+
+  scope.cancel();
+  const failure = `State ${stateName} timed out after ${bound.seconds} s`;
+  if (state.transitions?.some((t) => t.condition === "on_failure")) {
+    return { status: "failed" as const, error: failure, timed_out: true };
+  }
+  throw new Error(failure);
+}
+
 const {
   validateOutputActivity,
   storeTrajectoryPatternActivity,
   fetchWorkflowDefinition,
-  executeContainerRunActivity,
-  executeParallelContainerRunActivity,
   executeOutputHandlerActivity,
   runRepositoryActionActivity,
   runImageGenerateActivity,
@@ -311,6 +463,14 @@ const HOST_ACTIONS_GATED_APART: ReadonlySet<string> = new Set([
 
 /** Without a heartbeat for this long, a host action's worker is lost. */
 const HOST_ACTION_HEARTBEAT_TIMEOUT = "1 minute";
+
+/** A host action's own limit in seconds, its activity's: two hours, or twelve for one that waits at the gate inside its call. */
+function hostActionLimitSeconds(action: string): number {
+  return (HOST_ACTIONS_GATED_APART.has(action) ? 2 : 12) * 3600;
+}
+
+/** The limit of the wait for a gated host action's person in seconds, its activity's: the gate's 72 hours and one more. */
+const HOST_ACTION_APPROVAL_LIMIT_SECONDS = 73 * 3600;
 
 /**
  * The activity that runs a host action. An apply over several hosts, one at
@@ -896,15 +1056,22 @@ export async function aegis_workflow(
       await emit("WorkflowStateEntered", { state_name: currentState });
 
       // Execute State
-      const stateOutput = await executeState(
+      const stateName = currentState;
+      const stateOutput = await runWithinStateTimeout(
         state,
-        currentState,
-        blackboard,
-        emit,
-        executionId,
-        humanSignal,
-        Object.keys(definition.states),
-        security_context_name,
+        stateName,
+        (bound) =>
+          executeState(
+            state,
+            stateName,
+            blackboard,
+            emit,
+            executionId,
+            humanSignal,
+            Object.keys(definition.states),
+            bound,
+            security_context_name,
+          ),
       );
 
       await emit("WorkflowStateExited", {
@@ -1110,6 +1277,7 @@ async function executeState(
   executionId: string,
   humanSignal: HumanSignal,
   stateNames: readonly string[],
+  bound: StateBound,
   securityContextName?: string,
 ): Promise<any> {
   switch (state.kind) {
@@ -1140,6 +1308,12 @@ async function executeState(
 
       // Iteration bound: state config > workflow-level context > default of 10
       const maxIterations: number = state.max_iterations ?? 10;
+
+      // The step's own limit: each iteration one run, within its activity's
+      // limit.
+      bound.ownLimit(
+        (runLimitSeconds + AGENT_RUN_LIMIT_MARGIN_SECONDS) * maxIterations,
+      );
 
       // Judge agents come from the state YAML declaration (ADR-016/017).
       // Falling back to a blackboard key is an anti-pattern and is explicitly removed.
@@ -1380,6 +1554,14 @@ async function executeState(
         return await runImageGenerateStep(args, executionId, blackboard);
       }
       if (HOST_ACTIONS.has(state.action)) {
+        // The step's own limit: the action's, and the wait for its person
+        // when its approval is waited for apart.
+        bound.ownLimit(
+          hostActionLimitSeconds(state.action) +
+            (HOST_ACTIONS_GATED_APART.has(state.action)
+              ? HOST_ACTION_APPROVAL_LIMIT_SECONDS
+              : 0),
+        );
         return await runHostActionStep(
           state.action,
           args,
@@ -1393,13 +1575,22 @@ async function executeState(
       // read from args.cut and else args.message; the other actions read
       // args.message.
       const repositoryAction = REPOSITORY_ACTIONS[state.action];
+      const repositoryMessage =
+        repositoryAction === "tree_cut" ||
+        repositoryAction === "archive_render" ||
+        repositoryAction === "archive_deploy_wait"
+          ? (args.cut ?? args.message)
+          : args.message;
+      if (repositoryAction === "archive_deploy_wait") {
+        // The step's own limit: the wait's timeout and its activity's margin.
+        bound.ownLimit(
+          deployWaitTimeoutSeconds(repositoryMessage) +
+            DEPLOY_WAIT_MARGIN_SECONDS,
+        );
+      }
       return await runRepositoryStep(
         repositoryAction,
-        repositoryAction === "tree_cut" ||
-          repositoryAction === "archive_render" ||
-          repositoryAction === "archive_deploy_wait"
-          ? (args.cut ?? args.message)
-          : args.message,
+        repositoryMessage,
         executionId,
         blackboard,
         stateName,
@@ -1421,8 +1612,7 @@ async function executeState(
       const inputTransitions = state.transitions.filter((t) =>
         INPUT_CONDITIONS.has(t.condition),
       );
-      const timeoutMs =
-        (state.timeout ? parseTimeout(state.timeout) : 3600) * 1000;
+      const timeoutMs = bound.seconds * 1000;
 
       // What a control of the person's needs to answer the gate: its state,
       // the words it takes (none: any answer) and when it stops waiting, one
@@ -1515,6 +1705,8 @@ async function executeState(
       const panelLimitSeconds = Math.max(
         ...agentConfigs.map((a) => a.timeoutSeconds),
       );
+      // The step's own limit: the panel's activity's.
+      bound.ownLimit(panelLimitSeconds + AGENT_RUN_LIMIT_MARGIN_SECONDS);
       let parallelResult = await parallelAgentsActivity(panelLimitSeconds)({
         agents: agentConfigs,
         judges: state.judges_for_parallel,
@@ -1608,7 +1800,20 @@ async function executeState(
         image: renderedImage,
       });
 
-      const crResult = await executeContainerRunActivity({
+      // The step's own limit: its container's timeout on each attempt.
+      const crAttempts = state.container_run_retry?.max_attempts ?? 1;
+      const crOwnSeconds = durationSeconds(
+        state.container_run_resources?.timeout,
+      );
+      if (crOwnSeconds !== undefined) {
+        bound.ownLimit(
+          crOwnSeconds * crAttempts + CONTAINER_RUN_MARGIN_SECONDS,
+        );
+      }
+
+      const crResult = await containerRunActivities(
+        bound.seconds,
+      ).executeContainerRunActivity({
         execution_id: executionId,
         state_name: stateName,
         name: renderedName,
@@ -1626,10 +1831,13 @@ async function executeState(
             vm.name;
           return { ...vm, name: resolvedName };
         }),
-        resources: state.container_run_resources,
+        resources: containerResourcesWithin(
+          state.container_run_resources,
+          bound.seconds,
+        ),
         registry_credentials: state.container_run_registry_credentials,
         shell: state.container_run_shell ?? false,
-        max_attempts: state.container_run_retry?.max_attempts ?? 1,
+        max_attempts: crAttempts,
         tenant_id: (blackboard.tenant_id as string | undefined) || undefined,
         security_context_name: securityContextName,
         workflow_execution_id: executionId,
@@ -1707,6 +1915,14 @@ async function executeState(
         );
       }
 
+      // The step's own limit: its longest container's timeout.
+      for (const step of state.parallel_container_steps) {
+        const own = durationSeconds(step.resources?.timeout);
+        if (own !== undefined) {
+          bound.ownLimit(own + CONTAINER_RUN_MARGIN_SECONDS);
+        }
+      }
+
       const renderedSteps = state.parallel_container_steps.map((step) => ({
         name: step.name ? renderTemplate(step.name, blackboard) : step.name,
         image: renderTemplate(step.image, blackboard),
@@ -1725,7 +1941,7 @@ async function executeState(
             )
           : undefined,
         volumes: step.volumes,
-        resources: step.resources,
+        resources: containerResourcesWithin(step.resources, bound.seconds),
         registry_credentials: step.registry_credentials,
         shell: step.shell,
       }));
@@ -1736,7 +1952,9 @@ async function executeState(
         completion: state.parallel_container_completion ?? "all_succeed",
       });
 
-      const pcrResult = await executeParallelContainerRunActivity({
+      const pcrResult = await containerRunActivities(
+        bound.seconds,
+      ).executeParallelContainerRunActivity({
         execution_id: executionId,
         state_name: stateName,
         steps: renderedSteps,

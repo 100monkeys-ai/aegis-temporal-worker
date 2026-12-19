@@ -67,6 +67,11 @@ vi.mock("../logger.js", () => ({
   },
 }));
 
+/** Each cancel of a state's scope: a step cut at its state's bound. */
+const { scopeCancels } = vi.hoisted(() => ({
+  scopeCancels: [] as boolean[],
+}));
+
 /** Each activity the workflow takes from a proxy, with that proxy's options. */
 const { activityProxyReads } = vi.hoisted(() => ({
   activityProxyReads: [] as Array<{ activity: string; options: unknown }>,
@@ -95,6 +100,14 @@ vi.mock("@temporalio/workflow", () => ({
   condition: vi.fn(async (predicate: () => boolean) => predicate()),
   workflowInfo: vi.fn(() => ({ workflowId: "exec-123" })),
   sleep: sleepMock,
+  CancellationScope: class {
+    run<T>(fn: () => Promise<T>): Promise<T> {
+      return fn();
+    }
+    cancel(): void {
+      scopeCancels.push(true);
+    }
+  },
   log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
 
@@ -3509,6 +3522,10 @@ describe("a Human gate shows its rendered prompt and carries the person's feedba
     vi.mocked(condition).mockImplementation((async (
       predicate: () => boolean,
     ) => {
+      // A state's bound waits on its step, not on a signal: let the step
+      // run, and deliver nothing to a wait its step ended.
+      for (let i = 0; i < 50 && !predicate(); i++) await Promise.resolve();
+      if (predicate()) return true;
       const next = signals.shift();
       if (next) {
         const handler = vi.mocked(setHandler).mock.calls.at(-1)?.[1] as (
@@ -3665,9 +3682,14 @@ describe("a Human gate shows its rendered prompt and carries the person's feedba
     expect(humanInputRequested()[1].prompt).toBe(
       `"approved" is not an answer this gate takes; answer yes or no.\n\n${GATE_PROMPT}`,
     );
-    // It waits again within what is left of the gate's timeout.
-    const waits = vi.mocked(condition).mock.calls.map((call) => call[1]);
-    expect(waits).toHaveLength(2);
+    // It waits again within what is left of the gate's timeout. The waits
+    // before the gate's are ANALYZE's bound, at 3600 s and then widened to
+    // its agent's limit.
+    const waits = vi
+      .mocked(condition)
+      .mock.calls.map((call) => call[1])
+      .slice(-2);
+    expect(vi.mocked(condition).mock.calls).toHaveLength(4);
     expect(waits[1]).toBeLessThanOrEqual(waits[0] as number);
   });
 
@@ -3863,6 +3885,10 @@ describe("a Human gate shows its rendered prompt and carries the person's feedba
         predicate: () => boolean,
         timeout?: number | string,
       ) => {
+        // Time passes at the gate, not while a state's bound waits on a
+        // step that ends at once.
+        for (let i = 0; i < 50 && !predicate(); i++) await Promise.resolve();
+        if (predicate()) return true;
         vi.setSystemTime(Date.now() + 10 * 60 * 1000);
         return deliver(predicate, timeout as number);
       }) as typeof condition);
@@ -5149,5 +5175,292 @@ describe("publishEventActivity's activity options", () => {
         retry: { maximumAttempts: 3 },
       });
     }
+  });
+});
+
+// ADR-015, Update of 2026-12-19: "Yes, enforce a state's timeout." A declared
+// timeout bounds every kind exactly; an omitted one is the larger of 3600 s
+// and the step's own limit. A step at its bound is cancelled and fails with
+// "State <NAME> timed out after <N> s", so on_failure takes it, or the run
+// fails.
+describe("a state's timeout bounds its step", () => {
+  let now = 0;
+  let nowSpy: { mockRestore(): void } | undefined;
+
+  /** Lets the step run until it waits, then moves the clock to the bound. */
+  async function conditionAtBound(
+    predicate: () => boolean,
+    timeout?: number | string,
+  ): Promise<boolean> {
+    for (let i = 0; i < 50; i++) {
+      if (predicate()) return true;
+      await Promise.resolve();
+    }
+    if (predicate()) return true;
+    if (typeof timeout === "number") now += timeout;
+    return false;
+  }
+
+  beforeEach(() => {
+    for (const fn of Object.values(activityMocks)) fn.mockReset();
+    for (const fn of Object.values(terminalActivityMocks)) fn.mockReset();
+    vi.mocked(proxyActivities).mockClear();
+    agentRunLimitSecondsMock.mockReset();
+    agentRunLimitSecondsMock.mockResolvedValue(1800);
+    activityMocks.publishEventActivity.mockResolvedValue(undefined);
+    scopeCancels.length = 0;
+    activityProxyReads.length = 0;
+    now = 1_000_000;
+    nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+    vi.mocked(condition).mockImplementation(conditionAtBound);
+  });
+
+  afterEach(() => {
+    nowSpy?.mockRestore();
+    vi.mocked(condition).mockImplementation(async (predicate) => predicate());
+  });
+
+  const hang = () => new Promise<never>(() => {});
+
+  function agentDefinition(extra: Record<string, unknown>, onFailure: boolean) {
+    return baseDefinition(
+      {
+        WORK: {
+          kind: "Agent",
+          agent: "slow-agent",
+          input: "go",
+          ...extra,
+          transitions: onFailure
+            ? [
+                { condition: "on_success", target: "DONE" },
+                { condition: "on_failure", target: "RECOVER" },
+              ]
+            : [{ condition: "on_success", target: "DONE" }],
+        },
+        DONE: { kind: "Action", action: "update_blackboard", transitions: [] },
+        RECOVER: {
+          kind: "Action",
+          action: "update_blackboard",
+          transitions: [],
+        },
+      } as TemporalWorkflowDefinition["states"],
+      "WORK",
+    );
+  }
+
+  it("cancels an Agent step at its declared timeout and takes on_failure", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      agentDefinition({ timeout: "120s" }, true),
+    );
+    activityMocks.executeAgentActivity.mockImplementation(hang);
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(scopeCancels).toHaveLength(1);
+    expect(result.status).toBe("completed");
+    expect(result.final_state).toBe("RECOVER");
+    expect(result.blackboard?.WORK).toEqual({
+      status: "failed",
+      error: "State WORK timed out after 120 s",
+      timed_out: true,
+    });
+  });
+
+  it("fails the run when the timed-out state declares no on_failure", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      agentDefinition({ timeout: "120s" }, false),
+    );
+    activityMocks.executeAgentActivity.mockImplementation(hang);
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("failed");
+    expect(result.error).toBe("State WORK timed out after 120 s");
+    expect(activityMocks.publishEventActivity).toHaveBeenCalledWith(
+      expect.objectContaining({ event_type: "WorkflowExecutionFailed" }),
+    );
+  });
+
+  it("does not cut a step that ends within its declared timeout", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      agentDefinition({ timeout: "120s" }, true),
+    );
+    activityMocks.executeAgentActivity.mockResolvedValue({
+      status: "completed",
+      output: "done",
+    });
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(scopeCancels).toHaveLength(0);
+    expect(result.final_state).toBe("DONE");
+  });
+
+  it.each([
+    ["an agent limit of 1800 s and one iteration, a bound of 3600 s", 1800, 1, 3600],
+    ["an agent limit of 7200 s and one iteration, a bound of 7260 s", 7200, 1, 7260],
+    ["an agent limit of 2445 s and up to 3 iterations, a bound of 7515 s", 2445, 3, 7515],
+  ])(
+    "gives an Agent state with no timeout and %s",
+    async (_case, limit, iterations, bound) => {
+      agentRunLimitSecondsMock.mockResolvedValue(limit);
+      activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+        agentDefinition({ max_iterations: iterations }, false),
+      );
+      activityMocks.executeAgentActivity.mockImplementation(hang);
+
+      const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+      expect(result.error).toBe(`State WORK timed out after ${bound} s`);
+    },
+  );
+
+  it("keeps a declared timeout longer than the agent's own limit as the outer bound", async () => {
+    agentRunLimitSecondsMock.mockResolvedValue(600);
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      agentDefinition({ timeout: "300s", max_iterations: 1 }, false),
+    );
+    activityMocks.executeAgentActivity.mockImplementation(hang);
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    // The declared 300 s is enforced exactly, inside the agent's 660 s.
+    expect(result.error).toBe("State WORK timed out after 300 s");
+    expect(proxyActivities).toHaveBeenCalledWith(
+      expect.objectContaining({ startToCloseTimeout: "660 seconds" }),
+    );
+  });
+
+  function containerDefinition(extra: Record<string, unknown>) {
+    return baseDefinition(
+      {
+        BUILD: {
+          kind: "ContainerRun",
+          container_run_image: "alpine",
+          container_run_command: ["true"],
+          ...extra,
+          transitions: [],
+        },
+      } as TemporalWorkflowDefinition["states"],
+      "BUILD",
+    );
+  }
+
+  it.each([
+    [
+      "no timeout and resources.timeout 30m",
+      {},
+      "30m",
+      "1800s",
+      "3660 seconds",
+    ],
+    [
+      "no timeout and resources.timeout 1h 30m",
+      {},
+      "1h 30m",
+      "5400s",
+      "5520 seconds",
+    ],
+    [
+      "no timeout and no resources.timeout",
+      {},
+      undefined,
+      "3600s",
+      "3660 seconds",
+    ],
+    [
+      "timeout 600s and resources.timeout 30m",
+      { timeout: "600s" },
+      "30m",
+      "600s",
+      "660 seconds",
+    ],
+    [
+      "timeout 7200s and resources.timeout 30m",
+      { timeout: "7200s" },
+      "30m",
+      "1800s",
+      "7260 seconds",
+    ],
+  ])(
+    "runs a ContainerRun state with %s within its bound",
+    async (_case, extra, resourceTimeout, sent, startToClose) => {
+      activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+        containerDefinition({
+          ...extra,
+          ...(resourceTimeout === undefined
+            ? {}
+            : { container_run_resources: { timeout: resourceTimeout } }),
+        }),
+      );
+      activityMocks.executeContainerRunActivity.mockResolvedValue({
+        exit_code: 0,
+        stdout: "",
+        stderr: "",
+        duration_ms: 1,
+        attempts: 1,
+      });
+
+      const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+      expect(result.status).toBe("completed");
+      expect(activityMocks.executeContainerRunActivity).toHaveBeenCalledWith(
+        expect.objectContaining({
+          resources: expect.objectContaining({ timeout: sent }),
+        }),
+      );
+      expect(
+        activityProxyReads.find(
+          (r) =>
+            r.activity === "executeContainerRunActivity" &&
+            (r.options as { startToCloseTimeout?: string })
+              ?.startToCloseTimeout === startToClose,
+        ),
+      ).toBeDefined();
+    },
+  );
+
+  it("gives a host_state_apply step, whose approval is waited for apart, a bound past the gate's 72 hours", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          APPLY: {
+            kind: "Action",
+            action: "host_state_apply",
+            args: {},
+            transitions: [],
+          },
+        } as TemporalWorkflowDefinition["states"],
+        "APPLY",
+      ),
+    );
+    terminalActivityMocks.runHostActionActivity.mockImplementation(hang);
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.error).toBe(`State APPLY timed out after ${75 * 3600} s`);
+  });
+
+  it("leaves a Human state to its own wait and default_response", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          ASK: {
+            kind: "Human",
+            prompt: "ok?",
+            timeout: "60s",
+            default_response: "no",
+            transitions: [],
+          },
+        } as TemporalWorkflowDefinition["states"],
+        "ASK",
+      ),
+    );
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(scopeCancels).toHaveLength(0);
+    expect(result.status).toBe("completed");
+    expect(result.output).toEqual({ response: "no", timeout: true });
   });
 });
