@@ -151,13 +151,26 @@ const {
   validateOutputActivity,
   storeTrajectoryPatternActivity,
   fetchWorkflowDefinition,
-  publishEventActivity,
   executeContainerRunActivity,
   executeParallelContainerRunActivity,
   executeOutputHandlerActivity,
   runRepositoryActionActivity,
   runImageGenerateActivity,
 } = agentActivities;
+
+/**
+ * A publish gives up on its own after 30 s (PUBLISH_EVENT_TIMEOUT_MS), so an
+ * attempt still running after a minute is lost or stuck, and Temporal retries
+ * it then rather than after the ten minutes the other activities are given.
+ * Execution eea94d78's first publish never finished (2026-12-19), and five
+ * runs of 2026-12-18 each waited out ten minutes for a retry that succeeded.
+ */
+const { publishEventActivity } = proxyActivities<typeof activities>({
+  startToCloseTimeout: "1 minute",
+  retry: {
+    maximumAttempts: 3,
+  },
+});
 
 const workspaceActivities = proxyActivities<{
   createEphemeralWorkspaceActivity: typeof import("../activities/index.js").createEphemeralWorkspaceActivity;

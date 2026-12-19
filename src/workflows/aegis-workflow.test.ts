@@ -67,14 +67,28 @@ vi.mock("../logger.js", () => ({
   },
 }));
 
+/** Each activity the workflow takes from a proxy, with that proxy's options. */
+const { activityProxyReads } = vi.hoisted(() => ({
+  activityProxyReads: [] as Array<{ activity: string; options: unknown }>,
+}));
+
 vi.mock("@temporalio/workflow", () => ({
   proxyActivities: vi.fn(
-    (options?: { retry?: { maximumAttempts?: number } }) => ({
-      ...(options?.retry?.maximumAttempts === 1
-        ? terminalActivityMocks
-        : activityMocks),
-      agentRunLimitSecondsActivity: agentRunLimitSecondsMock,
-    }),
+    (options?: { retry?: { maximumAttempts?: number } }) =>
+      new Proxy(
+        {
+          ...(options?.retry?.maximumAttempts === 1
+            ? terminalActivityMocks
+            : activityMocks),
+          agentRunLimitSecondsActivity: agentRunLimitSecondsMock,
+        } as Record<string, unknown>,
+        {
+          get(target, property) {
+            activityProxyReads.push({ activity: String(property), options });
+            return target[property as string];
+          },
+        },
+      ),
   ),
   setHandler: vi.fn(),
   defineSignal: vi.fn(() => Symbol("humanInput")),
@@ -5111,3 +5125,29 @@ describe("an Action state runs the workflow's own operation", () => {
 // A System state runs a shell command only. One whose rendered command is an
 // action's name is refused before any process starts, and never reaches a
 // shell or the orchestrator's repository action.
+
+// Execution eea94d78 (2026-12-19): an attempt of the run's first
+// publishEventActivity that never finished held the run for the shared
+// ten-minute start-to-close before Temporal could retry it (five more runs
+// on 2026-12-18 waited out all ten minutes). A publish's own deadline is
+// 30 s, so its attempt is given a minute: a lost or stuck attempt is
+// retried in about a minute, not ten.
+describe("publishEventActivity's activity options", () => {
+  it("bounds an attempt at one minute, with retries", () => {
+    const reads = activityProxyReads.filter(
+      (read) => read.activity === "publishEventActivity",
+    );
+    expect(reads.length, "publishEventActivity is never taken").toBeGreaterThan(
+      0,
+    );
+    for (const { options } of reads) {
+      expect(
+        options,
+        `publishEventActivity is taken from a proxy with ${JSON.stringify(options)}`,
+      ).toEqual({
+        startToCloseTimeout: "1 minute",
+        retry: { maximumAttempts: 3 },
+      });
+    }
+  });
+});

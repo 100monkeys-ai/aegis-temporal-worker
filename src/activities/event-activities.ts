@@ -23,10 +23,12 @@ export interface PublishEventParams {
 }
 
 /**
- * How long one publish waits for the orchestrator to answer before it gives
- * up and throws, so Temporal retries it: well under the activity's
- * start-to-close (about ten minutes). Run f6e31891's publish waited all ten
- * on a POST nothing answered (2026-12-13).
+ * How long one publish waits, for its service token and the orchestrator's
+ * answer together, before it gives up and throws, so Temporal retries it:
+ * under the activity's one-minute start-to-close. Run f6e31891's publish
+ * waited all ten minutes of the old start-to-close on a POST nothing answered
+ * (2026-12-13); execution eea94d78's waited on its token, which this deadline
+ * did not cover (2026-12-19).
  */
 export const PUBLISH_EVENT_TIMEOUT_MS = 30_000;
 
@@ -63,7 +65,10 @@ export async function publishEventActivity(
     PUBLISH_EVENT_TIMEOUT_MS,
   );
   try {
-    const token = await getServiceToken();
+    // The token is fetched under the same deadline as the POST: a token
+    // endpoint that never answers must not hold the publish past it
+    // (execution eea94d78, 2026-12-19).
+    const token = await getServiceToken(controller.signal);
     const response = await fetch(endpoint, {
       method: "POST",
       headers: {

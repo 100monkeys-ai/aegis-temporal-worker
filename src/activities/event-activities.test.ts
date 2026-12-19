@@ -2,9 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { errorLog } = vi.hoisted(() => ({ errorLog: vi.fn() }));
 
-vi.mock("../auth/token-manager.js", () => ({
-  getServiceToken: vi.fn().mockResolvedValue("test-token"),
+const { getServiceToken } = vi.hoisted(() => ({
+  getServiceToken: vi.fn(),
 }));
+
+vi.mock("../auth/token-manager.js", () => ({ getServiceToken }));
 
 vi.mock("../logger.js", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: errorLog, debug: vi.fn() },
@@ -31,6 +33,8 @@ describe("publishEventActivity", () => {
   beforeEach(() => {
     vi.useFakeTimers();
     errorLog.mockReset();
+    getServiceToken.mockReset();
+    getServiceToken.mockResolvedValue("test-token");
   });
 
   afterEach(() => {
@@ -83,5 +87,38 @@ describe("publishEventActivity", () => {
     await expect(publishEventActivity(EVENT)).resolves.toBeUndefined();
     expect(vi.getTimerCount(), "the timeout outlived the publish").toBe(0);
     expect(errorLog).not.toHaveBeenCalled();
+  });
+
+  // Execution eea94d78 (2026-12-19): the run's first publish hung past its
+  // 30 s timeout because the token was fetched outside it. The one deadline
+  // covers the token and the POST together.
+  it("gives up within its timeout when the token never comes", async () => {
+    getServiceToken.mockReset();
+    getServiceToken.mockImplementation(
+      (signal?: AbortSignal) =>
+        new Promise((_resolve, reject) => {
+          signal?.addEventListener("abort", () => reject(signal.reason));
+        }),
+    );
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    const outcome = publishEventActivity(EVENT).then(
+      () => "resolved",
+      (error: unknown) => error,
+    );
+    await vi.advanceTimersByTimeAsync(PUBLISH_EVENT_TIMEOUT_MS);
+    await vi.advanceTimersByTimeAsync(0);
+
+    const settled = await Promise.race([
+      outcome,
+      Promise.resolve("still waiting"),
+    ]);
+    expect(settled, "the publish outlived its timeout").not.toBe(
+      "still waiting",
+    );
+    expect(settled).toBeInstanceOf(Error);
+    expect(String((settled as Error).message)).toMatch(/did not answer within/);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });
