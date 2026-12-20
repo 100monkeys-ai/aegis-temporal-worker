@@ -1407,6 +1407,9 @@ export async function executeParallelContainerRunActivity(params: {
         max_attempts: 1,
         tenant_id: params.tenant_id || undefined,
         security_context_name: params.securityContextName,
+        // The run each step is placed on the network of (AEGIS ADR-169 D8).
+        workflow_execution_id: params.execution_id,
+        network: step.network,
       };
       const response = await aegisRuntimeClient.executeContainerRun(request);
       return { name: step.name, ...response };

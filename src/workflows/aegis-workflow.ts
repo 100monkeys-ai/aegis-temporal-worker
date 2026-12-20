@@ -1931,7 +1931,7 @@ async function executeState(
         tenant_id: (blackboard.tenant_id as string | undefined) || undefined,
         security_context_name: securityContextName,
         workflow_execution_id: executionId,
-        network_mode: state.container_run_network_mode,
+        network: state.container_run_network,
       });
 
       if (crResult.exit_code === 0) {
@@ -2034,6 +2034,7 @@ async function executeState(
         resources: containerResourcesWithin(step.resources, bound.seconds),
         registry_credentials: step.registry_credentials,
         shell: step.shell,
+        network: step.network,
       }));
 
       await emit("ContainerRunStarted", {

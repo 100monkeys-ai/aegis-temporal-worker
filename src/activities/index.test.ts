@@ -212,6 +212,35 @@ describe("Temporal activities", () => {
     });
   });
 
+  it("places each parallel step on its run's network under its own policy (AEGIS ADR-169 D8)", async () => {
+    executeContainerRunMock.mockResolvedValue({
+      exit_code: 0,
+      stdout: "",
+      stderr: "",
+      duration_ms: 1,
+      attempts: 1,
+    });
+    const npm = { egress: [{ preset: "npm", ports: [], paths: [] }], peers: [] };
+
+    await executeParallelContainerRunActivity({
+      execution_id: "wf-exec-7",
+      state_name: "CI",
+      completion: "all_succeed",
+      steps: [
+        { name: "install", image: "node:24", command: ["npm", "ci"], network: npm },
+        { name: "lint", image: "node:24", command: ["true"] },
+      ],
+    });
+
+    const requests = executeContainerRunMock.mock.calls.map((c) => c[0]);
+    expect(requests[0]).toMatchObject({
+      workflow_execution_id: "wf-exec-7",
+      network: npm,
+    });
+    expect(requests[1].workflow_execution_id).toBe("wf-exec-7");
+    expect(requests[1].network).toBeUndefined();
+  });
+
   it("returns failure result (no throw) for all_succeed when any step fails", async () => {
     executeContainerRunMock
       .mockResolvedValueOnce(ok(0, "unit"))

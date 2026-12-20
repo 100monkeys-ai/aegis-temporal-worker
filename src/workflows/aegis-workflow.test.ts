@@ -3387,9 +3387,10 @@ describe("a ParallelAgents state's activity limit follows its agents' run limits
 });
 
 // The Forge's EXECUTE_TESTS: a ContainerRun step's `repository` volume and its
-// `network_mode` reach the orchestrator as the manifest names them; the
-// orchestrator mounts the run's repository and picks the step network.
-describe("a ContainerRun step's repository volume and network mode", () => {
+// network policy reach the orchestrator as the definition names them; the
+// orchestrator mounts the run's repository and places the step on its run's
+// network (AEGIS ADR-169).
+describe("a ContainerRun step's repository volume and network policy", () => {
   beforeEach(() => {
     for (const fn of Object.values(activityMocks)) {
       fn.mockReset();
@@ -3404,7 +3405,7 @@ describe("a ContainerRun step's repository volume and network mode", () => {
     });
   });
 
-  it("passes `repository`, `repository:<label>` and `network_mode: egress` through unchanged", async () => {
+  it("passes `repository`, `repository:<label>` and the network policy through unchanged", async () => {
     activityMocks.fetchWorkflowDefinition.mockResolvedValue(
       baseDefinition(
         {
@@ -3425,7 +3426,10 @@ describe("a ContainerRun step's repository volume and network mode", () => {
                 read_only: true,
               },
             ],
-            container_run_network_mode: "egress",
+            container_run_network: {
+              egress: [{ preset: "pypi", ports: [], paths: [] }],
+              peers: [],
+            },
             transitions: [],
           },
         },
@@ -3445,7 +3449,10 @@ describe("a ContainerRun step's repository volume and network mode", () => {
       { name: "repository", mount_path: "/workspace", read_only: false },
       { name: "repository:docs", mount_path: "/docs", read_only: true },
     ]);
-    expect(call.network_mode).toBe("egress");
+    expect(call.network).toEqual({
+      egress: [{ preset: "pypi", ports: [], paths: [] }],
+      peers: [],
+    });
   });
 
   // EXECUTE_TESTS of run ec3f9b6b: with no tenant on the request, core read
@@ -3561,7 +3568,7 @@ describe("a ContainerRun step's repository volume and network mode", () => {
     expect(call.tenant_id).toBe("u-test");
   });
 
-  it("sends no network_mode when the state names none", async () => {
+  it("sends no network when the state names none", async () => {
     activityMocks.fetchWorkflowDefinition.mockResolvedValue(
       baseDefinition(
         {
@@ -3579,7 +3586,7 @@ describe("a ContainerRun step's repository volume and network mode", () => {
     await aegis_workflow({ workflow_id: "wf-1", input: {} });
 
     const call = activityMocks.executeContainerRunActivity.mock.calls[0][0];
-    expect(call.network_mode).toBeUndefined();
+    expect(call.network).toBeUndefined();
   });
 });
 

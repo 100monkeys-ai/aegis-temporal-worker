@@ -1,7 +1,7 @@
 /**
  * The Forge's wire contract, with the real libraries: the vendored
  * `aegis-proto` loads with the client's options and declares
- * RunRepositoryAction and ExecuteContainerRunRequest's `network_mode`, and
+ * RunRepositoryAction and ExecuteContainerRunRequest's `network`, and
  * their messages round-trip through protobufjs as the worker sends and reads
  * them. `client.test.ts` mocks the loader, so it cannot hold this.
  */
@@ -76,7 +76,7 @@ describe("RunRepositoryAction on the wire", () => {
 });
 
 describe("ExecuteContainerRunRequest on the wire", () => {
-  it("carries network_mode", () => {
+  it("carries the step's network policy", () => {
     const method = runtimeService.ExecuteContainerRun;
     const decoded = method.requestDeserialize(
       method.requestSerialize({
@@ -87,11 +87,28 @@ describe("ExecuteContainerRunRequest on the wire", () => {
         volumes: [
           { name: "repository", mount_path: "/workspace", read_only: false },
         ],
-        network_mode: "egress",
+        network: {
+          egress: [
+            {
+              host: "registry.npmjs.org",
+              ports: [443],
+              protocol: "NETWORK_PROTOCOL_TLS",
+              tls: "TLS_MODE_PASSTHROUGH",
+              paths: [],
+            },
+            { any_public_host: true, ports: [443] },
+          ],
+          peers: [{ service: "db", ports: [5432] }],
+        },
       }),
     ) as Record<string, any>;
 
-    expect(decoded.network_mode).toBe("egress");
+    expect(decoded.network_mode).toBeUndefined();
+    expect(decoded.network.egress[0].host).toBe("registry.npmjs.org");
+    expect(decoded.network.egress[0].ports).toEqual([443]);
+    expect(decoded.network.egress[0].protocol).toBe("NETWORK_PROTOCOL_TLS");
+    expect(decoded.network.egress[1].any_public_host).toBe(true);
+    expect(decoded.network.peers[0]).toEqual({ service: "db", ports: [5432] });
     expect(decoded.volumes[0].name).toBe("repository");
   });
 });

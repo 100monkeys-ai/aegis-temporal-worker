@@ -97,6 +97,20 @@ export interface ContainerRunConfig {
   resources?: ContainerResources;
   registry_credentials?: string;
   shell?: boolean;
+  /** The step's network policy as it runs, in the request's wire form
+   *  (AEGIS ADR-169 D1, D10); absent: no network. */
+  network?: NetworkPolicy;
+}
+
+/**
+ * A step's network policy in `aegis.runtime.v1.NetworkPolicy`'s wire form,
+ * as the orchestrator's definition carries it (AEGIS ADR-169 D10). The
+ * worker passes it on unchanged; the orchestrator validates it again and
+ * bounds it by the run's security context.
+ */
+export interface NetworkPolicy {
+  egress?: Array<Record<string, unknown>>;
+  peers?: Array<{ service: string; ports: number[] }>;
 }
 
 /**
@@ -123,9 +137,8 @@ export interface ExecuteContainerRunRequest {
   security_context_name?: string;
   /** The workflow execution ID for correlating container runs back to their parent workflow. */
   workflow_execution_id?: string;
-  /** The step's network mode as the manifest names it (`egress` runs it on
-   *  the node's step network); absent means the default. */
-  network_mode?: string;
+  /** The step's network policy (AEGIS ADR-169); absent: no network. */
+  network?: NetworkPolicy;
 }
 
 /**
@@ -253,8 +266,8 @@ export interface WorkflowState {
   container_run_registry_credentials?: string;
   container_run_retry?: RetryConfig;
   container_run_shell?: boolean;
-  /** The step's network mode as the manifest names it, e.g. `egress`. */
-  container_run_network_mode?: string;
+  /** The state's network policy as it runs, in wire form (AEGIS ADR-169). */
+  container_run_network?: NetworkPolicy;
 
   // ParallelContainerRun-specific fields (ADR-050)
   parallel_container_steps?: ContainerRunConfig[];
