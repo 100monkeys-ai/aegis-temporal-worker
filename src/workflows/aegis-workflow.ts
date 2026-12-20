@@ -916,6 +916,9 @@ export async function aegis_workflow(
     await publishEventActivity({
       event_type: eventType,
       execution_id: executionId,
+      // The run's tenant, which the orchestrator always starts it with: it
+      // checks the run is that tenant's before it takes the event.
+      tenant_id: tenant_id ?? "",
       temporal_sequence_number: temporalSequenceNumber++,
       workflow_id: workflowId,
       timestamp: new Date().toISOString(),
@@ -1255,7 +1258,7 @@ export async function aegis_workflow(
 
   // Every branch runs to its end, and a branch may start others as it goes.
   branches.push(runBranch(definition.initial_state));
-  for (let awaited = 0; awaited < branches.length; ) {
+  for (let awaited = 0; awaited < branches.length;) {
     const upTo = branches.length;
     await Promise.all(branches.slice(awaited, upTo));
     awaited = upTo;
@@ -1292,7 +1295,9 @@ export async function aegis_workflow(
     const result = failure.result;
     const reason = result.error ?? result.output?.error;
     const named =
-      heldBack.length > 0 ? `${reason} (held back: ${heldBack.join(", ")})` : reason;
+      heldBack.length > 0
+        ? `${reason} (held back: ${heldBack.join(", ")})`
+        : reason;
     await emit("WorkflowExecutionFailed", {
       error: named,
       final_blackboard: blackboard,
@@ -1937,6 +1942,7 @@ async function executeState(
       if (crResult.exit_code === 0) {
         await emit("ContainerRunCompleted", {
           state_name: stateName,
+          name: renderedName,
           exit_code: crResult.exit_code,
           duration_ms: crResult.duration_ms,
           attempts: crResult.attempts,
@@ -1944,6 +1950,7 @@ async function executeState(
       } else {
         await emit("ContainerRunFailed", {
           state_name: stateName,
+          name: renderedName,
           exit_code: crResult.exit_code,
           stderr: crResult.stderr,
           duration_ms: crResult.duration_ms,
@@ -2037,11 +2044,15 @@ async function executeState(
         network: step.network,
       }));
 
-      await emit("ContainerRunStarted", {
-        state_name: stateName,
-        step_count: renderedSteps.length,
-        completion: state.parallel_container_completion ?? "all_succeed",
-      });
+      // One event per step (AEGIS ADR-170): each step started, then each
+      // step's own result.
+      for (const step of renderedSteps) {
+        await emit("ContainerRunStarted", {
+          state_name: stateName,
+          name: step.name,
+          image: step.image,
+        });
+      }
 
       const pcrResult = await containerRunActivities(
         bound.seconds,
@@ -2066,32 +2077,23 @@ async function executeState(
         ]),
       );
 
-      if (pcrResult.overall_success) {
-        await emit("ContainerRunCompleted", {
-          state_name: stateName,
-          overall_success: pcrResult.overall_success,
-          completion: pcrResult.completion,
-          succeeded: pcrResult.succeeded,
-          failed: pcrResult.failed,
-          step_results: pcrResult.results.map((r) => ({
-            name: r.name,
-            exit_code: r.exit_code,
-            duration_ms: r.duration_ms,
-          })),
-        });
-      } else {
-        await emit("ContainerRunFailed", {
-          state_name: stateName,
-          overall_success: pcrResult.overall_success,
-          completion: pcrResult.completion,
-          succeeded: pcrResult.succeeded,
-          failed: pcrResult.failed,
-          step_results: pcrResult.results.map((r) => ({
-            name: r.name,
-            exit_code: r.exit_code,
-            stderr: r.stderr,
-          })),
-        });
+      for (const result of pcrResult.results) {
+        if (result.exit_code === 0) {
+          await emit("ContainerRunCompleted", {
+            state_name: stateName,
+            name: result.name,
+            exit_code: result.exit_code,
+            duration_ms: result.duration_ms,
+          });
+        } else {
+          await emit("ContainerRunFailed", {
+            state_name: stateName,
+            name: result.name,
+            exit_code: result.exit_code,
+            stderr: result.stderr,
+            duration_ms: result.duration_ms,
+          });
+        }
       }
 
       return {

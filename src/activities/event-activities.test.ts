@@ -1,124 +1,240 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
-const { errorLog } = vi.hoisted(() => ({ errorLog: vi.fn() }));
-
-const { getServiceToken } = vi.hoisted(() => ({
-  getServiceToken: vi.fn(),
-}));
-
-vi.mock("../auth/token-manager.js", () => ({ getServiceToken }));
+import { describe, expect, it, vi } from "vitest";
 
 vi.mock("../logger.js", () => ({
-  logger: { info: vi.fn(), warn: vi.fn(), error: errorLog, debug: vi.fn() },
+  logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
 
-import {
-  PUBLISH_EVENT_TIMEOUT_MS,
-  publishEventActivity,
-} from "./event-activities.js";
+import { publishRequest, type PublishEventParams } from "./event-activities.js";
 
-const EVENT = {
-  event_type: "WorkflowStateEntered",
+const RUN = {
   execution_id: "f6e31891-0000-4000-8000-000000000000",
-  temporal_sequence_number: 7,
+  tenant_id: "tenant-acme",
+  temporal_sequence_number: 3,
+  timestamp: "2026-12-20T10:00:00.000Z",
 };
 
+function request(
+  event_type: string,
+  fields: Partial<PublishEventParams> = {},
+): Record<string, unknown> {
+  return publishRequest({ ...RUN, event_type, ...fields });
+}
+
 /**
- * A POST to `/v1/temporal-events` that is never answered must not hold the
- * activity to its start-to-close (about ten minutes, run f6e31891 on
- * 2026-12-13): the publish gives up well before it, logs why, and throws so
- * Temporal retries.
+ * Every event the workflow emits becomes its `ExecutionEvents` kind, with
+ * the run's tenant, its sequence and when the worker observed it (AEGIS
+ * ADR-170).
  */
-describe("publishEventActivity", () => {
-  beforeEach(() => {
-    vi.useFakeTimers();
-    errorLog.mockReset();
-    getServiceToken.mockReset();
-    getServiceToken.mockResolvedValue("test-token");
+describe("publishRequest", () => {
+  it("names the run, its tenant, the sequence and the time observed", () => {
+    expect(
+      request("WorkflowExecutionStarted", { workflow_id: "wf-1" }),
+    ).toEqual({
+      execution_id: RUN.execution_id,
+      tenant_id: "tenant-acme",
+      sequence: 3,
+      observed_at: RUN.timestamp,
+      workflow_execution_started: { workflow_id: "wf-1" },
+    });
   });
 
-  afterEach(() => {
-    vi.useRealTimers();
-    vi.unstubAllGlobals();
+  it.each<[string, Partial<PublishEventParams>, Record<string, unknown>]>([
+    [
+      "WorkflowStateEntered",
+      { state_name: "BUILD" },
+      { workflow_state_entered: { state_name: "BUILD" } },
+    ],
+    [
+      "WorkflowStateExited",
+      { state_name: "BUILD", output: { ok: true } },
+      {
+        workflow_state_exited: {
+          state_name: "BUILD",
+          output_json: '{"ok":true}',
+        },
+      },
+    ],
+    [
+      "WorkflowIterationStarted",
+      { iteration_number: 2 },
+      { workflow_iteration_started: { iteration_number: 2 } },
+    ],
+    [
+      "WorkflowIterationCompleted",
+      { iteration_number: 2, output: "done" },
+      {
+        workflow_iteration_completed: {
+          iteration_number: 2,
+          output_json: '"done"',
+        },
+      },
+    ],
+    [
+      "WorkflowIterationFailed",
+      { iteration_number: 2, error: "no" },
+      { workflow_iteration_failed: { iteration_number: 2, error: "no" } },
+    ],
+    [
+      "RefinementApplied",
+      { iteration_number: 2, code_diff: "-a\n+b", agent_id: "coder" },
+      {
+        refinement_applied: {
+          agent_id: "coder",
+          iteration_number: 2,
+          code_diff: "-a\n+b",
+        },
+      },
+    ],
+    [
+      "WorkflowStateVisitLimitExceeded",
+      { state_name: "LOOP", max_visits: 3, actual_visits: 4 },
+      {
+        workflow_state_visit_limit_exceeded: {
+          state_name: "LOOP",
+          max_visits: 3,
+          actual_visits: 4,
+        },
+      },
+    ],
+    [
+      "WorkflowExecutionCompleted",
+      {
+        final_blackboard: { a: 1 },
+        final_output: "out",
+        skipped_states: ["DEPLOY"],
+      },
+      {
+        workflow_execution_completed: {
+          final_blackboard_json: '{"a":1}',
+          final_output_json: '"out"',
+          artifacts: [],
+          final_state: undefined,
+          skipped_states: ["DEPLOY"],
+        },
+      },
+    ],
+    [
+      "WorkflowExecutionFailed",
+      { error: "boom", final_blackboard: { a: 1 } },
+      {
+        workflow_execution_failed: {
+          error: "boom",
+          final_blackboard_json: '{"a":1}',
+          final_output_json: undefined,
+          final_state: undefined,
+        },
+      },
+    ],
+    [
+      "SubworkflowTriggered",
+      {
+        child_execution_id: "c1",
+        child_workflow_id: "w2",
+        mode: "blocking",
+        parent_state_name: "CALL",
+      },
+      {
+        subworkflow_triggered: {
+          child_execution_id: "c1",
+          child_workflow_id: "w2",
+          mode: "blocking",
+          parent_state_name: "CALL",
+        },
+      },
+    ],
+    [
+      "SubworkflowCompleted",
+      { child_execution_id: "c1", result_key: "child" },
+      {
+        subworkflow_completed: {
+          child_execution_id: "c1",
+          result_key: "child",
+        },
+      },
+    ],
+    [
+      "SubworkflowFailed",
+      { child_execution_id: "c1", error: "child failed" },
+      {
+        subworkflow_failed: { child_execution_id: "c1", error: "child failed" },
+      },
+    ],
+    [
+      "HumanInputRequested",
+      {
+        state_name: "GATE",
+        prompt: "ok?",
+        responses: ["approve", "reject"],
+        expires_at: "2026-12-21T00:00:00Z",
+      },
+      {
+        human_input_requested: {
+          state_name: "GATE",
+          prompt: "ok?",
+          default_response: undefined,
+          responses: ["approve", "reject"],
+          expires_at: "2026-12-21T00:00:00Z",
+        },
+      },
+    ],
+    [
+      "ContainerRunStarted",
+      { state_name: "TEST", name: "unit", image: "node:24" },
+      {
+        container_run_started: {
+          state_name: "TEST",
+          step_name: "unit",
+          image: "node:24",
+        },
+      },
+    ],
+    [
+      "ContainerRunCompleted",
+      { state_name: "TEST", name: "unit", exit_code: 0, duration_ms: 1200 },
+      {
+        container_run_completed: {
+          state_name: "TEST",
+          step_name: "unit",
+          exit_code: 0,
+          duration_ms: 1200,
+        },
+      },
+    ],
+    [
+      "ContainerRunFailed",
+      {
+        state_name: "TEST",
+        name: "unit",
+        exit_code: 2,
+        stderr: "1 failing",
+        duration_ms: 900,
+      },
+      {
+        container_run_failed: {
+          state_name: "TEST",
+          step_name: "unit",
+          exit_code: 2,
+          error: "1 failing",
+          duration_ms: 900,
+        },
+      },
+    ],
+  ])("%s", (eventType, fields, arm) => {
+    expect(request(eventType, fields)).toMatchObject(arm);
   });
 
-  it("gives up on an unanswered POST well before the activity's ten minutes, and logs it", async () => {
-    let signal: AbortSignal | undefined;
-    vi.stubGlobal(
-      "fetch",
-      vi.fn((_url: string, init: RequestInit) => {
-        signal = init.signal ?? undefined;
-        // Answers only when aborted, as a stuck connection does.
-        return new Promise((_resolve, reject) => {
-          init.signal?.addEventListener("abort", () =>
-            reject(init.signal?.reason),
-          );
-        });
+  it("refuses, without retry, an event with no tenant or of no kind", () => {
+    expect(() =>
+      publishRequest({
+        ...RUN,
+        tenant_id: "",
+        event_type: "WorkflowStateEntered",
       }),
+    ).toThrow(
+      expect.objectContaining({ nonRetryable: true, type: "NoTenant" }),
     );
-
-    const published = publishEventActivity(EVENT);
-    const outcome = published.then(
-      () => "resolved",
-      (error: unknown) => error,
+    expect(() => request("IntentExecutionPipelineStarted")).toThrow(
+      expect.objectContaining({ nonRetryable: true, type: "UnknownEventType" }),
     );
-    await vi.advanceTimersByTimeAsync(PUBLISH_EVENT_TIMEOUT_MS);
-
-    expect(PUBLISH_EVENT_TIMEOUT_MS).toBeLessThanOrEqual(60_000);
-    expect(signal, "the POST carries no abort signal").toBeDefined();
-    const error = await outcome;
-    expect(error).toBeInstanceOf(Error);
-    expect(String((error as Error).message)).toMatch(/did not answer within/);
-    expect(errorLog).toHaveBeenCalledWith(
-      expect.objectContaining({
-        event_type: EVENT.event_type,
-        execution_id: EVENT.execution_id,
-        timeout_ms: PUBLISH_EVENT_TIMEOUT_MS,
-      }),
-      expect.stringContaining("Failed to publish event"),
-    );
-  });
-
-  it("publishes an answered event and clears its timer", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => new Response("{}", { status: 200 })),
-    );
-    await expect(publishEventActivity(EVENT)).resolves.toBeUndefined();
-    expect(vi.getTimerCount(), "the timeout outlived the publish").toBe(0);
-    expect(errorLog).not.toHaveBeenCalled();
-  });
-
-  // Execution eea94d78 (2026-12-19): the run's first publish hung past its
-  // 30 s timeout because the token was fetched outside it. The one deadline
-  // covers the token and the POST together.
-  it("gives up within its timeout when the token never comes", async () => {
-    getServiceToken.mockReset();
-    getServiceToken.mockImplementation(
-      (signal?: AbortSignal) =>
-        new Promise((_resolve, reject) => {
-          signal?.addEventListener("abort", () => reject(signal.reason));
-        }),
-    );
-    const fetchMock = vi.fn();
-    vi.stubGlobal("fetch", fetchMock);
-
-    const outcome = publishEventActivity(EVENT).then(
-      () => "resolved",
-      (error: unknown) => error,
-    );
-    await vi.advanceTimersByTimeAsync(PUBLISH_EVENT_TIMEOUT_MS);
-    await vi.advanceTimersByTimeAsync(0);
-
-    const settled = await Promise.race([
-      outcome,
-      Promise.resolve("still waiting"),
-    ]);
-    expect(settled, "the publish outlived its timeout").not.toBe(
-      "still waiting",
-    );
-    expect(settled).toBeInstanceOf(Error);
-    expect(String((settled as Error).message)).toMatch(/did not answer within/);
-    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

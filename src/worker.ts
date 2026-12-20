@@ -8,6 +8,8 @@ import { config } from "./config.js";
 import { logger } from "./logger.js";
 import * as activitiesModule from "./activities/index.js";
 import { instrumentActivity } from "./observability/metrics.js";
+import { platformConfigFromEnv } from "./platform/config.js";
+import { startPlatform } from "./platform/client.js";
 
 /**
  * Wrap every exported activity function with Prometheus instrumentation.
@@ -39,6 +41,15 @@ export async function startWorker(): Promise<void> {
   logger.info("Initializing Temporal worker...");
 
   try {
+    // The platform certificate first: a worker that cannot publish a run's
+    // events to the orchestrator takes no task (AEGIS ADR-170, ADR-171).
+    const platform = platformConfigFromEnv();
+    await startPlatform(platform);
+    logger.info(
+      { url: platform.url, certificates: platform.certificates.mode },
+      "Platform client ready",
+    );
+
     // Connect to Temporal Server
     const connection = await NativeConnection.connect({
       address: config.temporal.address,

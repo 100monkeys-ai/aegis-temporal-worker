@@ -504,6 +504,104 @@ describe("aegis_workflow container orchestration behavior", () => {
     expect(testOutput?.["lint"]?.exit_code).toBe(0);
   });
 
+  // AEGIS ADR-170: every event names the run's tenant, and a parallel state
+  // reports each step, not an aggregate: each start, then each step's result.
+  it("publishes each ParallelContainerRun step's start and result, every event with the run's tenant", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          TEST: {
+            kind: "ParallelContainerRun",
+            parallel_container_steps: [
+              { name: "unit", image: "rust:1.75", command: ["cargo", "test"] },
+              {
+                name: "lint",
+                image: "rust:1.76",
+                command: ["cargo", "clippy"],
+              },
+            ],
+            parallel_container_completion: "all_succeed",
+            transitions: [],
+          },
+        },
+        "TEST",
+      ),
+    );
+    activityMocks.executeParallelContainerRunActivity.mockResolvedValue({
+      overall_success: false,
+      completion: "all_succeed",
+      succeeded: 1,
+      failed: 1,
+      results: [
+        {
+          name: "unit",
+          exit_code: 0,
+          stdout: "ok",
+          stderr: "",
+          duration_ms: 12,
+        },
+        {
+          name: "lint",
+          exit_code: 1,
+          stdout: "",
+          stderr: "2 warnings",
+          duration_ms: 8,
+        },
+      ],
+    });
+
+    await aegis_workflow({
+      workflow_id: "wf-1",
+      input: {},
+      tenant_id: "tenant-acme",
+    });
+
+    const events = activityMocks.publishEventActivity.mock.calls.map(
+      ([event]: [Record<string, unknown>]) => event,
+    );
+    expect(events.length).toBeGreaterThan(0);
+    for (const event of events) {
+      expect(event.tenant_id).toBe("tenant-acme");
+    }
+    const steps = events
+      .filter((event) => String(event.event_type).startsWith("ContainerRun"))
+      .map(({ event_type, state_name, name, image, exit_code, stderr }) => ({
+        event_type,
+        state_name,
+        name,
+        ...(image ? { image } : {}),
+        ...(exit_code !== undefined ? { exit_code } : {}),
+        ...(stderr ? { stderr } : {}),
+      }));
+    expect(steps).toEqual([
+      {
+        event_type: "ContainerRunStarted",
+        state_name: "TEST",
+        name: "unit",
+        image: "rust:1.75",
+      },
+      {
+        event_type: "ContainerRunStarted",
+        state_name: "TEST",
+        name: "lint",
+        image: "rust:1.76",
+      },
+      {
+        event_type: "ContainerRunCompleted",
+        state_name: "TEST",
+        name: "unit",
+        exit_code: 0,
+      },
+      {
+        event_type: "ContainerRunFailed",
+        state_name: "TEST",
+        name: "lint",
+        exit_code: 1,
+        stderr: "2 warnings",
+      },
+    ]);
+  });
+
   it("passes -s flag when runner_flags is '-s' so Python does not prepend /workspace to sys.path", async () => {
     // Regression: without runner_flags="-s", `python /workspace/solution.py` puts
     // /workspace at sys.path[0].  Every import then triggers _fill_cache which
@@ -5599,9 +5697,24 @@ describe("a state's timeout bounds its step", () => {
   });
 
   it.each([
-    ["an agent limit of 1800 s and one iteration, a bound of 3600 s", 1800, 1, 3600],
-    ["an agent limit of 7200 s and one iteration, a bound of 7260 s", 7200, 1, 7260],
-    ["an agent limit of 2445 s and up to 3 iterations, a bound of 7515 s", 2445, 3, 7515],
+    [
+      "an agent limit of 1800 s and one iteration, a bound of 3600 s",
+      1800,
+      1,
+      3600,
+    ],
+    [
+      "an agent limit of 7200 s and one iteration, a bound of 7260 s",
+      7200,
+      1,
+      7260,
+    ],
+    [
+      "an agent limit of 2445 s and up to 3 iterations, a bound of 7515 s",
+      2445,
+      3,
+      7515,
+    ],
   ])(
     "gives an Agent state with no timeout and %s",
     async (_case, limit, iterations, bound) => {
@@ -5861,7 +5974,9 @@ describe("aegis_workflow needs: fan-out and fan-in", () => {
     expect(log.indexOf("start D")).toBeGreaterThan(log.indexOf("end C"));
     expect(result.final_state).toBe("D");
     expect(
-      eventsOf("WorkflowStateEntered").map((e) => e.state_name).sort(),
+      eventsOf("WorkflowStateEntered")
+        .map((e) => e.state_name)
+        .sort(),
     ).toEqual(["A", "B", "C", "D"]);
     expect(eventsOf("WorkflowExecutionCompleted")).toHaveLength(1);
   });
@@ -5936,7 +6051,10 @@ describe("aegis_workflow needs: fan-out and fan-in", () => {
     activityMocks.fetchWorkflowDefinition.mockResolvedValue(
       baseDefinition(
         {
-          A: { ...step("A"), transitions: [{ condition: "always", target: "B" }] },
+          A: {
+            ...step("A"),
+            transitions: [{ condition: "always", target: "B" }],
+          },
           B: step("B"),
         },
         "A",
