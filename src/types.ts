@@ -197,6 +197,18 @@ export interface TemporalWorkflowDefinition {
    *  structured workflow output. Leaf string values are rendered; types are
    *  coerced according to `output_schema` when present. */
   output_template?: Record<string, any>;
+  /** The run's concurrency group (AEGIS ADR-050, Update of 2026-12-19, E4). */
+  concurrency?: ConcurrencySpec;
+}
+
+/**
+ * A concurrency group (AEGIS ADR-050, Update of 2026-12-19, E4): `group` is a
+ * Handlebars template rendered against the run's input when it is asked for,
+ * scoped to the tenant; `cancel_in_progress` defaults to false.
+ */
+export interface ConcurrencySpec {
+  group: string;
+  cancel_in_progress?: boolean;
 }
 
 /**
@@ -216,6 +228,9 @@ export interface JudgeConfig {
  */
 export interface WorkflowState {
   kind: StateKind;
+
+  /** A concurrency group held only while this state runs (E4 item 1). */
+  concurrency?: ConcurrencySpec;
 
   // Agent-specific fields
   agent?: string;

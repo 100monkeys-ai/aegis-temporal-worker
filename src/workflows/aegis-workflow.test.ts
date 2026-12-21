@@ -73,6 +73,14 @@ const { scopeCancels } = vi.hoisted(() => ({
   scopeCancels: [] as boolean[],
 }));
 
+/** The concurrency group mutex as the run reaches it (ADR-050 E4). */
+const { groupMocks } = vi.hoisted(() => ({
+  groupMocks: {
+    startChild: vi.fn(),
+    externalSignal: vi.fn(),
+  },
+}));
+
 /** Each activity the workflow takes from a proxy, with that proxy's options. */
 const { activityProxyReads } = vi.hoisted(() => ({
   activityProxyReads: [] as Array<{ activity: string; options: unknown }>,
@@ -97,7 +105,12 @@ vi.mock("@temporalio/workflow", () => ({
       ),
   ),
   setHandler: vi.fn(),
-  defineSignal: vi.fn(() => Symbol("humanInput")),
+  defineSignal: vi.fn((name: string) => ({ signal: name })),
+  startChild: groupMocks.startChild,
+  getExternalWorkflowHandle: vi.fn((id: string) => ({
+    signal: (signal: unknown, ...args: unknown[]) =>
+      groupMocks.externalSignal(id, signal, ...args),
+  })),
   condition: vi.fn(async (predicate: () => boolean) => predicate()),
   workflowInfo: vi.fn(() => ({ workflowId: "exec-123" })),
   sleep: sleepMock,
@@ -107,6 +120,9 @@ vi.mock("@temporalio/workflow", () => ({
     }
     cancel(): void {
       scopeCancels.push(true);
+    }
+    static nonCancellable<T>(fn: () => Promise<T>): Promise<T> {
+      return fn();
     }
   },
   log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
@@ -6313,5 +6329,200 @@ describe("an ImageBuild state builds its image through RunImageBuild", () => {
 
     expect(activityMocks.runImageBuildActivity).not.toHaveBeenCalled();
     expect(result.status).toBe("failed");
+  });
+});
+
+describe("aegis_workflow concurrency groups (AEGIS ADR-050, Update of 2026-12-19, E4)", () => {
+  /** The run's handler for the mutex's notices, as the run registered it. */
+  const noticeHandler = () =>
+    vi
+      .mocked(setHandler)
+      .mock.calls.find(
+        ([signal]) => (signal as { signal?: string })?.signal === "concurrency",
+      )?.[1] as (notice: Record<string, unknown>) => void;
+
+  const events = () =>
+    activityMocks.publishEventActivity.mock.calls.map(
+      ([e]) => e as Record<string, any>,
+    );
+
+  const step = (name: string) => ({
+    kind: "ContainerRun" as const,
+    container_run_name: name,
+    container_run_image: "node:22",
+    container_run_command: ["true"],
+    transitions: [],
+  });
+
+  beforeEach(() => {
+    for (const fn of Object.values(activityMocks)) fn.mockReset();
+    groupMocks.startChild.mockReset();
+    groupMocks.externalSignal.mockReset();
+    vi.mocked(setHandler).mockClear();
+    activityMocks.publishEventActivity.mockResolvedValue(undefined);
+    activityMocks.executeContainerRunActivity.mockResolvedValue({
+      exit_code: 0,
+      stdout: "",
+      stderr: "",
+      duration_ms: 1,
+      attempts: 1,
+    });
+  });
+
+  it("asks the tenant's group mutex with its rendered group, runs once granted, and releases the group at its end", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue({
+      ...baseDefinition({ BUILD: step("build") }),
+      concurrency: {
+        group: "deploy-{{input.environment}}",
+        cancel_in_progress: true,
+      },
+    });
+    groupMocks.startChild.mockImplementation(async () => {
+      noticeHandler()({ group: "deploy-production", kind: "granted" });
+    });
+
+    const result = await aegis_workflow({
+      workflow_id: "wf-1",
+      tenant_id: "tenant-a",
+      input: { environment: "production" },
+    });
+
+    expect(result.status).toBe("completed");
+    expect(groupMocks.startChild).toHaveBeenCalledWith(
+      "aegis_concurrency_group",
+      {
+        workflowId: "aegis-concurrency:tenant-a:deploy-production",
+        args: [
+          {
+            tenant_id: "tenant-a",
+            group: "deploy-production",
+            first: { execution_id: "exec-123", cancel_in_progress: true },
+          },
+        ],
+        parentClosePolicy: "ABANDON",
+      },
+    );
+    expect(groupMocks.externalSignal).toHaveBeenCalledWith(
+      "aegis-concurrency:tenant-a:deploy-production",
+      { signal: "releaseGroup" },
+      "exec-123",
+      undefined,
+    );
+    expect(events().map((e) => e.event_type)).not.toContain(
+      "WorkflowConcurrencyWaiting",
+    );
+  });
+
+  it("waits while another run holds the group, publishing the group and the holder, then starts", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue({
+      ...baseDefinition({ BUILD: step("build") }),
+      concurrency: { group: "deploy-staging" },
+    });
+    groupMocks.startChild.mockImplementation(async () => {
+      noticeHandler()({
+        group: "deploy-staging",
+        kind: "waiting",
+        holder_execution_id: "exec-1",
+      });
+    });
+    activityMocks.publishEventActivity.mockImplementation(async (e: any) => {
+      if (e.event_type === "WorkflowConcurrencyWaiting") {
+        noticeHandler()({ group: "deploy-staging", kind: "granted" });
+      }
+    });
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("completed");
+    const waiting = events().find(
+      (e) => e.event_type === "WorkflowConcurrencyWaiting",
+    );
+    expect(waiting).toMatchObject({
+      group: "deploy-staging",
+      holder_execution_id: "exec-1",
+    });
+    const types = events().map((e) => e.event_type);
+    expect(types.indexOf("WorkflowConcurrencyWaiting")).toBeLessThan(
+      types.indexOf("WorkflowStateEntered"),
+    );
+  });
+
+  it("a waiter superseded by a newer run ends cancelled with the reason and starts nothing", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue({
+      ...baseDefinition({ BUILD: step("build") }),
+      concurrency: { group: "deploy-staging" },
+    });
+    groupMocks.startChild.mockImplementation(async () => {
+      noticeHandler()({
+        group: "deploy-staging",
+        kind: "superseded",
+        by: "exec-3",
+      });
+    });
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result).toMatchObject({
+      status: "cancelled",
+      error: "superseded by exec-3",
+    });
+    expect(
+      events().find((e) => e.event_type === "WorkflowExecutionCancelled"),
+    ).toMatchObject({
+      reason: "superseded by exec-3",
+    });
+    expect(activityMocks.executeContainerRunActivity).not.toHaveBeenCalled();
+    expect(events().map((e) => e.event_type)).not.toContain(
+      "WorkflowStateEntered",
+    );
+  });
+
+  it("a state's group is held only while that state runs", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          MIGRATE: {
+            ...step("migrate"),
+            concurrency: { group: "deploy-production" },
+            transitions: [{ condition: "on_success", target: "AFTER" }],
+          },
+          AFTER: step("after"),
+        },
+        "MIGRATE",
+      ),
+    );
+    const order: string[] = [];
+    groupMocks.startChild.mockImplementation(async (_t: string, opts: any) => {
+      order.push(`ask ${opts.args[0].first.state_name}`);
+      noticeHandler()({
+        group: "deploy-production",
+        kind: "granted",
+        state_name: "MIGRATE",
+      });
+    });
+    groupMocks.externalSignal.mockImplementation(
+      async (_id: string, _s: unknown, _e: string, state?: string) => {
+        order.push(`release ${state}`);
+      },
+    );
+    activityMocks.executeContainerRunActivity.mockImplementation(
+      async (req: any) => {
+        order.push(`run ${req.name ?? req.container_run_name ?? "step"}`);
+        return {
+          exit_code: 0,
+          stdout: "",
+          stderr: "",
+          duration_ms: 1,
+          attempts: 1,
+        };
+      },
+    );
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("completed");
+    expect(order[0]).toBe("ask MIGRATE");
+    expect(order[2]).toBe("release MIGRATE");
+    expect(order).toHaveLength(4);
   });
 });

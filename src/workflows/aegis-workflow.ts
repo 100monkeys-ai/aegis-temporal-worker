@@ -27,6 +27,7 @@ import type {
   ImageBuildAnswer,
 } from "../types.js";
 import * as activities from "../activities/index.js";
+import { RunGroups } from "./concurrency-group.js";
 
 // Proxy activities
 const agentActivities = proxyActivities<typeof activities>({
@@ -962,8 +963,26 @@ interface GenericWorkflowInput {
  * Instead of compiling definitions to creating TS code, it fetches the definition
  * at runtime and executes it step-by-step.
  */
+/**
+ * The generic interpreter. Every concurrency group the run or one of its
+ * states asked for is released when the run ends, whatever the outcome
+ * (AEGIS ADR-050, Update of 2026-12-19, E4 item 4).
+ */
 export async function aegis_workflow(
   args: GenericWorkflowInput,
+): Promise<WorkflowResult> {
+  // Registered before the humanInput signal, as every handler is, before any await.
+  const groups = new RunGroups(workflowInfo().workflowId);
+  try {
+    return await runAegisWorkflow(args, groups);
+  } finally {
+    await CancellationScope.nonCancellable(() => groups.release());
+  }
+}
+
+async function runAegisWorkflow(
+  args: GenericWorkflowInput,
+  groups: RunGroups,
 ): Promise<WorkflowResult> {
   const {
     workflow_id,
@@ -1099,6 +1118,55 @@ export async function aegis_workflow(
   // The run's repository, for `{{repository.path}}` and the rest.
   if (Array.isArray(repositories) && repositories.length > 0) {
     blackboard.repository = repositoryOnBlackboard(repositories[0]);
+  }
+
+  // The run's concurrency group (E4): it starts once it holds the group, and
+  // a run superseded while it waits ends cancelled without starting.
+  const holdGroup = async (
+    spec: { group: string; cancel_in_progress?: boolean },
+    stateName?: string,
+  ): Promise<boolean> => {
+    const group = renderTemplate(spec.group, blackboard);
+    if (group.trim() === "") {
+      throw new Error(
+        `the concurrency group "${spec.group}" renders empty against the run's input`,
+      );
+    }
+    return groups.acquire(
+      resolvedTenantId,
+      group,
+      spec.cancel_in_progress === true,
+      async (holder) => {
+        await emit("WorkflowConcurrencyWaiting", {
+          group,
+          holder_execution_id: holder,
+          ...(stateName !== undefined ? { state_name: stateName } : {}),
+        });
+      },
+      stateName,
+    );
+  };
+  const endCancelled = async (): Promise<WorkflowResult> => {
+    const reason = groups.supersededReason ?? "cancelled";
+    await emit("WorkflowExecutionCancelled", {
+      reason,
+      final_blackboard: blackboard,
+    });
+    return { status: "cancelled", error: reason, blackboard };
+  };
+  if (definition.concurrency) {
+    let held: boolean;
+    try {
+      held = await holdGroup(definition.concurrency);
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      await emit("WorkflowExecutionFailed", {
+        error,
+        final_blackboard: blackboard,
+      });
+      return { status: "failed", error, blackboard };
+    }
+    if (!held) return endCancelled();
   }
 
   // 3. Execution Loop
@@ -1243,20 +1311,31 @@ export async function aegis_workflow(
 
       try {
         const enterAndRun = async () => {
-          await emit("WorkflowStateEntered", { state_name: stateName });
-          return await runWithinStateTimeout(state, stateName, (bound) =>
-            executeState(
-              state,
-              stateName,
-              blackboard,
-              emit,
-              executionId,
-              humanSignal,
-              Object.keys(definition.states),
-              bound,
-              security_context_name,
-            ),
-          );
+          // A state's own concurrency group is held only while it runs (E4 item 1).
+          if (
+            state.concurrency &&
+            !(await holdGroup(state.concurrency, stateName))
+          ) {
+            throw new Error(groups.supersededReason ?? "superseded");
+          }
+          try {
+            await emit("WorkflowStateEntered", { state_name: stateName });
+            return await runWithinStateTimeout(state, stateName, (bound) =>
+              executeState(
+                state,
+                stateName,
+                blackboard,
+                emit,
+                executionId,
+                humanSignal,
+                Object.keys(definition.states),
+                bound,
+                security_context_name,
+              ),
+            );
+          } finally {
+            if (state.concurrency) await groups.release(stateName);
+          }
         };
         // Execute State
         const stateOutput =
@@ -1365,11 +1444,20 @@ export async function aegis_workflow(
   };
 
   // Every branch runs to its end, and a branch may start others as it goes.
-  branches.push(runBranch(definition.initial_state));
-  for (let awaited = 0; awaited < branches.length;) {
-    const upTo = branches.length;
-    await Promise.all(branches.slice(awaited, upTo));
-    awaited = upTo;
+  // They run in one scope, which a supersession in a concurrency group cancels.
+  const runScope = new CancellationScope();
+  groups.cancelsOnSupersession(runScope);
+  try {
+    await runScope.run(async () => {
+      branches.push(runBranch(definition.initial_state));
+      for (let awaited = 0; awaited < branches.length;) {
+        const upTo = branches.length;
+        await Promise.all(branches.slice(awaited, upTo));
+        awaited = upTo;
+      }
+    });
+  } catch (err) {
+    if (groups.supersededBy === undefined) throw err;
   }
 
   // ADR-087: destroy ephemeral workspace volume once the run has ended
@@ -1387,6 +1475,9 @@ export async function aegis_workflow(
       );
     }
   }
+
+  // A run superseded in its concurrency group ends cancelled, with the reason.
+  if (groups.supersededBy !== undefined) return endCancelled();
 
   // The needs states that never started: held back by a failure no
   // transition took, or skipped (item 5).
