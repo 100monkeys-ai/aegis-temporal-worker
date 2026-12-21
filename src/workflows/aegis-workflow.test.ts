@@ -18,6 +18,7 @@ const { activityMocks, terminalActivityMocks, executeAgentRpcMock } =
         executeOutputHandlerActivity: vi.fn(),
         runRepositoryActionActivity: vi.fn(),
         runImageGenerateActivity: vi.fn(),
+        runImageBuildActivity: vi.fn(),
         createEphemeralWorkspaceActivity: vi.fn(),
         destroyWorkspaceVolumeActivity: vi.fn(),
         // A gated host action's approval wait: polling only, so retried.
@@ -6069,5 +6070,248 @@ describe("aegis_workflow needs: fan-out and fan-in", () => {
     expect(eventsOf("WorkflowExecutionCompleted")[0].skipped_states).toBe(
       undefined,
     );
+  });
+});
+
+// AEGIS ADR-174: an ImageBuild state runs through the orchestrator's
+// RunImageBuild, never a ContainerRun. The worker renders the build, sends it
+// with the state's bound, and records the image or fails the state.
+describe("an ImageBuild state builds its image through RunImageBuild", () => {
+  beforeEach(() => {
+    for (const fn of Object.values(activityMocks)) {
+      fn.mockReset();
+    }
+    vi.mocked(proxyActivities).mockClear();
+    activityMocks.publishEventActivity.mockResolvedValue(undefined);
+  });
+
+  const digest = `sha256:${"a".repeat(64)}`;
+
+  function imageState(extra: Record<string, unknown> = {}) {
+    return {
+      kind: "ImageBuild" as const,
+      image_build: {
+        name: "Image — {{input.app}}",
+        source: { tree: "repos/nuclear-notes", revision: "{{input.rev}}" },
+        context: ".",
+        file: "apps/{{input.app}}/Dockerfile",
+        target: "{{input.app}}",
+        platforms: ["linux/amd64"],
+        build_args: { IMAGE_SHA: "{{input.rev}}" },
+        destination: "nuclear-notes/{{input.app}}",
+      },
+      transitions: [
+        { condition: "on_success" as const, target: "USE" },
+        { condition: "on_failure" as const, target: "BROKEN" },
+      ],
+      ...extra,
+    };
+  }
+
+  const followers = {
+    USE: {
+      kind: "Action" as const,
+      action: "update_blackboard",
+      args: { image: "{{{APP_IMAGE.output.image}}}" },
+      transitions: [],
+    },
+    BROKEN: {
+      kind: "Action" as const,
+      action: "update_blackboard",
+      args: { why: "{{{APP_IMAGE.output.sentence}}}" },
+      transitions: [],
+    },
+  };
+
+  it("sends the rendered build with its state and bound, and records the image for later states", async () => {
+    activityMocks.runImageBuildActivity.mockResolvedValue({
+      outcome: "built",
+      image: `registry.example/nuclear-notes/web@${digest}`,
+      image_id: `sha256:${"b".repeat(64)}`,
+      registry: "registry.example",
+      digest,
+      node_id: "node-1",
+      duration_ms: 61000,
+      log: "STEP 1/9",
+    });
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          APP_IMAGE: imageState({
+            timeout: "900s",
+          }),
+          ...followers,
+        },
+        "APP_IMAGE",
+      ),
+    );
+
+    const result = await aegis_workflow({
+      workflow_id: "wf-1",
+      input: { app: "web", rev: "8139" },
+      tenant_id: "tenant-a",
+    });
+
+    expect(activityMocks.executeContainerRunActivity).not.toHaveBeenCalled();
+    expect(activityMocks.runImageBuildActivity).toHaveBeenCalledTimes(1);
+    expect(activityMocks.runImageBuildActivity.mock.calls[0][0]).toEqual({
+      workflow_execution_id: "exec-123",
+      state_name: "APP_IMAGE",
+      name: "Image — web",
+      source: { tree: "repos/nuclear-notes", revision: "8139" },
+      context: ".",
+      file: "apps/web/Dockerfile",
+      target: "web",
+      platforms: ["linux/amd64"],
+      build_args: { IMAGE_SHA: "8139" },
+      destination: "nuclear-notes/web",
+      timeout: "900s",
+      tenant_id: "tenant-a",
+    });
+    expect(proxyActivities).toHaveBeenCalledWith({
+      startToCloseTimeout: "960 seconds",
+      retry: { maximumAttempts: 3 },
+    });
+    expect(result.status).toBe("completed");
+    expect(result.final_state).toBe("USE");
+    expect(result.blackboard?.APP_IMAGE).toEqual({
+      status: "success",
+      exit_code: 0,
+      output: {
+        image: `registry.example/nuclear-notes/web@${digest}`,
+        image_id: `sha256:${"b".repeat(64)}`,
+        registry: "registry.example",
+        digest,
+        node_id: "node-1",
+        duration_ms: 61000,
+      },
+    });
+    expect(result.blackboard?.image).toBe(
+      `registry.example/nuclear-notes/web@${digest}`,
+    );
+  });
+
+  it("sends the default bound when the state declares no timeout, and its network as the mapper gave it", async () => {
+    const network = { egress: [{ preset: "npm", ports: [] }], peers: [] };
+    activityMocks.runImageBuildActivity.mockResolvedValue({
+      outcome: "built",
+      image: `sha256:${"c".repeat(64)}`,
+      image_id: `sha256:${"c".repeat(64)}`,
+      node_id: "node-2",
+      duration_ms: 5,
+      log: "",
+    });
+    const state = imageState();
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          APP_IMAGE: {
+            ...state,
+            image_build: {
+              ...state.image_build,
+              target: undefined,
+              network,
+            },
+          },
+          ...followers,
+        },
+        "APP_IMAGE",
+      ),
+    );
+
+    await aegis_workflow({
+      workflow_id: "wf-1",
+      input: { app: "web", rev: "8139" },
+    });
+
+    const sent = activityMocks.runImageBuildActivity.mock.calls[0][0];
+    expect(sent.timeout).toBe("3600s");
+    expect(sent.network).toEqual(network);
+    expect(sent).not.toHaveProperty("target");
+    expect(proxyActivities).toHaveBeenCalledWith({
+      startToCloseTimeout: "3660 seconds",
+      retry: { maximumAttempts: 3 },
+    });
+  });
+
+  it.each([
+    ["refused", "node node-1 is not a build host"],
+    [
+      "failed",
+      "the build failed: a fetch of registry.npmjs.org was not declared",
+    ],
+    ["timed_out", "stopped at 900s; its partial image was removed"],
+  ])(
+    "fails the state when the build is %s, with the sentence and log, and on_failure takes it",
+    async (outcome, sentence) => {
+      activityMocks.runImageBuildActivity.mockResolvedValue({
+        outcome,
+        node_id: "node-1",
+        duration_ms: 12,
+        log: "STEP 3/9: RUN npm ci",
+        sentence,
+      });
+      activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+        baseDefinition({ APP_IMAGE: imageState(), ...followers }, "APP_IMAGE"),
+      );
+
+      const result = await aegis_workflow({
+        workflow_id: "wf-1",
+        input: { app: "web", rev: "8139" },
+      });
+
+      expect(activityMocks.runImageBuildActivity).toHaveBeenCalledTimes(1);
+      expect(result.final_state).toBe("BROKEN");
+      expect(result.blackboard?.APP_IMAGE).toEqual({
+        status: "failed",
+        exit_code: 1,
+        error: sentence,
+        output: {
+          outcome,
+          sentence,
+          log: "STEP 3/9: RUN npm ci",
+          node_id: "node-1",
+          duration_ms: 12,
+        },
+      });
+      expect(result.blackboard?.why).toBe(sentence);
+    },
+  );
+
+  it("fails the state with the transport's error once the activity's attempts are spent", async () => {
+    activityMocks.runImageBuildActivity.mockRejectedValue(
+      new Error("UNAVAILABLE: orchestrator"),
+    );
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition({ APP_IMAGE: imageState(), ...followers }, "APP_IMAGE"),
+    );
+
+    const result = await aegis_workflow({
+      workflow_id: "wf-1",
+      input: { app: "web", rev: "8139" },
+    });
+
+    expect(result.final_state).toBe("BROKEN");
+    expect(result.blackboard?.APP_IMAGE.status).toBe("failed");
+    expect(String(result.blackboard?.why)).toContain(
+      "UNAVAILABLE: orchestrator",
+    );
+  });
+
+  it("fails a state with no build before any call", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          APP_IMAGE: { ...imageState(), image_build: undefined },
+          ...followers,
+        },
+        "APP_IMAGE",
+      ),
+    );
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(activityMocks.runImageBuildActivity).not.toHaveBeenCalled();
+    expect(result.status).toBe("failed");
   });
 });

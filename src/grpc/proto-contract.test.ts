@@ -158,6 +158,92 @@ describe("aegis.runtime.v1 wire contract", () => {
     expect(decoded.sentence).toBe("this node has no image generation model");
   });
 
+  it("round-trips a RunImageBuildRequest with its source, build args and network", () => {
+    const method = runtimeService.RunImageBuild;
+    const request = {
+      workflow_execution_id: "exec-1",
+      state_name: "APP_IMAGE",
+      name: "Image — app",
+      source: { tree: "repos/nuclear-notes", revision: "8139" },
+      context: ".",
+      file: "apps/web/Dockerfile",
+      target: "app",
+      platforms: ["linux/amd64"],
+      build_args: { IMAGE_SHA: "8139" },
+      destination: "nuclear-notes/app",
+      network: { egress: [{ preset: "npm", ports: [] }], peers: [] },
+      timeout: "900s",
+    };
+
+    const decoded = method.requestDeserialize(
+      method.requestSerialize(request),
+    ) as Record<string, any>;
+
+    expect(decoded).toMatchObject({
+      ...request,
+      network: { egress: [{ preset: "npm" }] },
+    });
+  });
+
+  it("round-trips a RunImageBuildRequest with no network or target, each absent", () => {
+    const method = runtimeService.RunImageBuild;
+    const decoded = method.requestDeserialize(
+      method.requestSerialize({
+        workflow_execution_id: "exec-1",
+        state_name: "PG_IMAGE",
+        name: "postgres",
+        source: { tree: "repos/nuclear-notes", revision: "8139" },
+        context: "db",
+        file: "db/Dockerfile",
+        destination: "nuclear-notes/postgres",
+        timeout: "3600s",
+      }),
+    ) as Record<string, any>;
+
+    expect(decoded.network).toBeNull();
+    expect(decoded.target).toBeUndefined();
+    expect(decoded.platforms).toEqual([]);
+    expect(decoded.build_args).toEqual({});
+  });
+
+  it("reads a RunImageBuildResponse's outcome by name and its duration as a number", () => {
+    const method = runtimeService.RunImageBuild;
+    const digest = `sha256:${"a".repeat(64)}`;
+    const decoded = method.responseDeserialize(
+      method.responseSerialize({
+        outcome: "IMAGE_BUILD_OUTCOME_BUILT",
+        image: `registry.example/nuclear-notes/app@${digest}`,
+        image_id: `sha256:${"b".repeat(64)}`,
+        registry: "registry.example",
+        digest,
+        node_id: "node-1",
+        duration_ms: 2 ** 40 + 3,
+        log: "STEP 1/9",
+      }),
+    ) as Record<string, any>;
+
+    expect(decoded.outcome).toBe("IMAGE_BUILD_OUTCOME_BUILT");
+    expect(decoded.digest).toBe(digest);
+    expect(decoded.duration_ms).toBe(2 ** 40 + 3);
+    expect(decoded.sentence).toBeUndefined();
+  });
+
+  it("reads a refused RunImageBuildResponse with its sentence and no image", () => {
+    const method = runtimeService.RunImageBuild;
+    const decoded = method.responseDeserialize(
+      method.responseSerialize({
+        outcome: "IMAGE_BUILD_OUTCOME_REFUSED",
+        node_id: "node-1",
+        sentence: "node node-1 is not a build host",
+      }),
+    ) as Record<string, any>;
+
+    expect(decoded.outcome).toBe("IMAGE_BUILD_OUTCOME_REFUSED");
+    expect(decoded.image).toBeUndefined();
+    expect(decoded.registry).toBeUndefined();
+    expect(decoded.sentence).toBe("node node-1 is not a build host");
+  });
+
   describe("over a real @grpc/grpc-js channel", () => {
     let server: grpc.Server | undefined;
     let client: grpc.Client | undefined;

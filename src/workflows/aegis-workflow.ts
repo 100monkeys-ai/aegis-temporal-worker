@@ -24,6 +24,7 @@ import type {
   RunHostActionResponse,
   ContainerResources,
   TemporalWorkflowDefinition,
+  ImageBuildAnswer,
 } from "../types.js";
 import * as activities from "../activities/index.js";
 
@@ -167,6 +168,24 @@ function containerRunActivities(boundSeconds: number) {
 
 /** The time a container step's activity is given beyond its state's bound. */
 const CONTAINER_RUN_MARGIN_SECONDS = 60;
+
+/**
+ * The activity that runs an ImageBuild state (AEGIS ADR-174): its limit is
+ * the state's bound, which the build is also sent and stops at, plus a
+ * margin. It retries only a transport error, since every outcome of a build
+ * is answered, not thrown; a build sent again builds from the host's cache.
+ */
+function imageBuildActivity(boundSeconds: number) {
+  return proxyActivities<typeof activities>({
+    startToCloseTimeout: `${boundSeconds + IMAGE_BUILD_MARGIN_SECONDS} seconds`,
+    retry: {
+      maximumAttempts: 3,
+    },
+  }).runImageBuildActivity;
+}
+
+/** The time an image build's activity is given beyond its state's bound. */
+const IMAGE_BUILD_MARGIN_SECONDS = 60;
 
 /**
  * The bound a state's omitted `timeout` gives it at least: the default a
@@ -686,6 +705,95 @@ async function runImageGenerateStep(
     };
   }
   return { status: "success", exit_code: 0, output };
+}
+
+/**
+ * Runs an ImageBuild state (AEGIS ADR-174) through the orchestrator's
+ * RunImageBuild. Every field of the build but its network is rendered
+ * against the blackboard, as a ContainerRun's are; the build is sent with
+ * the state's bound, at which the engine stops it. A built image's reference
+ * and the facts of the build are the state's output, so a later state reads
+ * `<STATE>.output.image`. Any other outcome, and a transport error once the
+ * activity's attempts are spent, fails the state with the sentence, so its
+ * on_failure transition takes it: the build has no retry of its own.
+ */
+async function runImageBuildStep(
+  state: WorkflowState,
+  stateName: string,
+  executionId: string,
+  blackboard: Blackboard,
+  bound: StateBound,
+): Promise<any> {
+  const build = state.image_build;
+  if (!build || !build.source) {
+    throw new Error(
+      `Invalid ImageBuild state '${stateName}': missing its build`,
+    );
+  }
+  const render = (text: string) => renderTemplate(text, blackboard);
+  const buildArgs: Record<string, string> = {};
+  for (const [k, v] of Object.entries(build.build_args ?? {})) {
+    buildArgs[k] = render(String(v));
+  }
+  const target = build.target ? render(build.target) : "";
+  const tenantId = (blackboard.tenant_id as string | undefined) || undefined;
+  const params = {
+    workflow_execution_id: executionId,
+    state_name: stateName,
+    name: render(build.name),
+    source: {
+      tree: render(build.source.tree),
+      revision: render(build.source.revision),
+    },
+    context: render(build.context),
+    file: render(build.file),
+    ...(target ? { target } : {}),
+    platforms: (build.platforms ?? []).map(render),
+    build_args: buildArgs,
+    destination: render(build.destination),
+    ...(build.network ? { network: build.network } : {}),
+    timeout: `${bound.seconds}s`,
+    ...(tenantId ? { tenant_id: tenantId } : {}),
+  };
+
+  let answer: ImageBuildAnswer;
+  try {
+    answer = await imageBuildActivity(bound.seconds)(params);
+  } catch (error) {
+    const sentence = `image build: ${failureWithCauses(error)}`;
+    return {
+      status: "failed",
+      exit_code: 1,
+      error: sentence,
+      output: { sentence },
+    };
+  }
+  if (answer.outcome === "built" && answer.image) {
+    const output: Record<string, unknown> = { image: answer.image };
+    for (const key of ["image_id", "registry", "digest"] as const) {
+      if (answer[key]) output[key] = answer[key];
+    }
+    output.node_id = answer.node_id;
+    output.duration_ms = answer.duration_ms;
+    return { status: "success", exit_code: 0, output };
+  }
+  const sentence =
+    answer.sentence ??
+    (answer.outcome === "built"
+      ? "image build: the orchestrator answered built with no image"
+      : `image build: ${answer.outcome}`);
+  return {
+    status: "failed",
+    exit_code: 1,
+    error: sentence,
+    output: {
+      outcome: answer.outcome,
+      sentence,
+      log: answer.log,
+      node_id: answer.node_id,
+      duration_ms: answer.duration_ms,
+    },
+  };
 }
 
 /** A host action's answer, its result read as JSON where it is JSON. */
@@ -2204,6 +2312,15 @@ async function executeState(
         };
       }
     }
+
+    case "ImageBuild":
+      return await runImageBuildStep(
+        state,
+        stateName,
+        executionId,
+        blackboard,
+        bound,
+      );
 
     default:
       throw new Error(`Unknown state kind: ${state.kind}`);

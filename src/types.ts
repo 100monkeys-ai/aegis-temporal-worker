@@ -279,6 +279,10 @@ export interface WorkflowState {
   subworkflow_result_key?: string;
   subworkflow_input?: string;
 
+  // ImageBuild-specific (AEGIS ADR-174): the build as its manifest writes
+  // it, its network as it runs.
+  image_build?: ImageBuildConfig;
+
   // Output handler — egress mechanism fired after state execution (ADR-103)
   output_handler?: OutputHandlerConfig;
 
@@ -314,7 +318,32 @@ export type StateKind =
   | "ParallelAgents"
   | "ContainerRun"
   | "ParallelContainerRun"
-  | "Subworkflow";
+  | "Subworkflow"
+  | "ImageBuild";
+
+/**
+ * An ImageBuild state's build as the orchestrator's mapper sends it (AEGIS
+ * ADR-162, Update of 2026-12-19): every field but `network` a template the
+ * worker renders when the state runs.
+ */
+export interface ImageBuildConfig {
+  name: string;
+  source: ImageBuildSource;
+  context: string;
+  file: string;
+  target?: string;
+  platforms?: string[];
+  build_args?: Record<string, string>;
+  destination: string;
+  /** The state's effective network policy; absent, no network. */
+  network?: NetworkPolicy;
+}
+
+/** An image build's source: a code tree and a fixed revision of it. */
+export interface ImageBuildSource {
+  tree: string;
+  revision: string;
+}
 
 /**
  * Parallel agent configuration
@@ -709,6 +738,68 @@ export interface RunImageGenerateResponse {
   /** Each image written, in the order generated. */
   files: GeneratedFile[];
   /** The refusal, in the orchestrator's words, when nothing was generated. */
+  sentence?: string;
+}
+
+/**
+ * gRPC request for RunImageBuild (AEGIS ADR-174): an ImageBuild state's
+ * rendered build. Maps directly to proto RunImageBuildRequest; `target` and
+ * `network` are absent when the state sets none, never "".
+ */
+export interface RunImageBuildRequest {
+  /** The workflow execution the build belongs to. */
+  workflow_execution_id: string;
+  /** The ImageBuild state this call runs. */
+  state_name: string;
+  /** The state's rendered `name`. */
+  name: string;
+  source: ImageBuildSource;
+  context: string;
+  file: string;
+  target?: string;
+  platforms: string[];
+  build_args: Record<string, string>;
+  destination: string;
+  network?: NetworkPolicy;
+  /** The state's bound, `<n>s`. */
+  timeout: string;
+}
+
+/** proto ImageBuildOutcome, by name as the loader reads enums. */
+export type ImageBuildOutcomeName =
+  | "IMAGE_BUILD_OUTCOME_UNSPECIFIED"
+  | "IMAGE_BUILD_OUTCOME_BUILT"
+  | "IMAGE_BUILD_OUTCOME_REFUSED"
+  | "IMAGE_BUILD_OUTCOME_FAILED"
+  | "IMAGE_BUILD_OUTCOME_TIMED_OUT";
+
+/** gRPC response from RunImageBuild, as the wire carries it. */
+export interface RunImageBuildResponse {
+  outcome: ImageBuildOutcomeName;
+  image?: string;
+  image_id?: string;
+  registry?: string;
+  digest?: string;
+  node_id: string;
+  duration_ms: number;
+  log: string;
+  sentence?: string;
+}
+
+/**
+ * An image build's answer as the activity gives it to the workflow: the
+ * outcome by its short name, and every field the orchestrator did not set
+ * absent, never "".
+ */
+export interface ImageBuildAnswer {
+  outcome: "built" | "refused" | "failed" | "timed_out" | "unspecified";
+  image?: string;
+  image_id?: string;
+  registry?: string;
+  digest?: string;
+  node_id: string;
+  duration_ms: number;
+  log: string;
   sentence?: string;
 }
 

@@ -1481,3 +1481,74 @@ describe("AegisRuntimeClient.runImageGenerate", () => {
     ).rejects.toThrow("NOT_FOUND: workflow execution");
   });
 });
+
+describe("AegisRuntimeClient.runImageBuild", () => {
+  beforeEach(() => {
+    vi.resetModules();
+    mocks.runtimeCtorMock.mockReset();
+    mocks.metadataAddMock.mockReset();
+    for (const fn of Object.values(mocks.logger)) {
+      fn.mockReset();
+    }
+  });
+
+  function runtimeWith(rpc: ReturnType<typeof vi.fn>) {
+    mocks.runtimeCtorMock.mockImplementation(function () {
+      return {
+        RunImageBuild: rpc,
+        close: mocks.closeMock,
+        waitForReady: readyChannel,
+      };
+    });
+  }
+
+  const request = {
+    workflow_execution_id: "exec-1",
+    state_name: "APP_IMAGE",
+    name: "app",
+    source: { tree: "repos/nuclear-notes", revision: "8139" },
+    context: ".",
+    file: "apps/web/Dockerfile",
+    platforms: [],
+    build_args: {},
+    destination: "nuclear-notes/app",
+    timeout: "900s",
+  };
+
+  it("calls RunImageBuild with the request, the token and the run's tenant", async () => {
+    const built = {
+      outcome: "IMAGE_BUILD_OUTCOME_BUILT",
+      image: `sha256:${"c".repeat(64)}`,
+      node_id: "node-1",
+      duration_ms: 1200,
+      log: "",
+    };
+    const rpc = vi.fn((_req: any, _meta: any, cb: any) => {
+      cb(null, built);
+    });
+    runtimeWith(rpc);
+
+    const { aegisRuntimeClient } = await import("./client.js");
+    const answer = await aegisRuntimeClient.runImageBuild(request, "tenant-a");
+
+    expect(rpc).toHaveBeenCalledTimes(1);
+    expect(rpc.mock.calls[0][0]).toEqual(request);
+    expect(rpc.mock.calls[0][1].entries).toEqual([
+      ["authorization", "Bearer test-token"],
+      ["x-tenant-id", "tenant-a"],
+    ]);
+    expect(answer).toEqual(built);
+  });
+
+  it("rejects with the transport's error", async () => {
+    const rpc = vi.fn((_req: any, _meta: any, cb: any) => {
+      cb(new Error("UNAVAILABLE: orchestrator"), undefined);
+    });
+    runtimeWith(rpc);
+
+    const { aegisRuntimeClient } = await import("./client.js");
+    await expect(aegisRuntimeClient.runImageBuild(request)).rejects.toThrow(
+      "UNAVAILABLE: orchestrator",
+    );
+  });
+});

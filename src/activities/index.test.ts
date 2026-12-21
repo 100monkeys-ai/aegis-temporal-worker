@@ -7,10 +7,12 @@ const {
   runRepositoryActionMock,
   runImageGenerateMock,
   runHostActionMock,
+  runImageBuildMock,
   cancelMock,
   activityContext,
 } = vi.hoisted(() => ({
   runHostActionMock: vi.fn(),
+  runImageBuildMock: vi.fn(),
   executeContainerRunMock: vi.fn(),
   runRepositoryActionMock: vi.fn(),
   runImageGenerateMock: vi.fn(),
@@ -49,6 +51,7 @@ vi.mock("../grpc/client.js", () => ({
     runRepositoryAction: runRepositoryActionMock,
     runImageGenerate: runImageGenerateMock,
     runHostAction: runHostActionMock,
+    runImageBuild: runImageBuildMock,
     executeSystemCommand: vi.fn(),
     validateWithJudges: validateWithJudgesMock,
     storeTrajectoryPattern: vi.fn(),
@@ -220,14 +223,22 @@ describe("Temporal activities", () => {
       duration_ms: 1,
       attempts: 1,
     });
-    const npm = { egress: [{ preset: "npm", ports: [], paths: [] }], peers: [] };
+    const npm = {
+      egress: [{ preset: "npm", ports: [], paths: [] }],
+      peers: [],
+    };
 
     await executeParallelContainerRunActivity({
       execution_id: "wf-exec-7",
       state_name: "CI",
       completion: "all_succeed",
       steps: [
-        { name: "install", image: "node:24", command: ["npm", "ci"], network: npm },
+        {
+          name: "install",
+          image: "node:24",
+          command: ["npm", "ci"],
+          network: npm,
+        },
         { name: "lint", image: "node:24", command: ["true"] },
       ],
     });
@@ -1695,5 +1706,121 @@ describe("an Agent state's judges", () => {
 
     expect(validateWithJudgesMock).toHaveBeenCalledOnce();
     expect(validateWithJudgesMock.mock.calls[0][1]).toBe("tenant-a");
+  });
+});
+
+// The image build (RunImageBuild, AEGIS ADR-174): the activity sends the
+// rendered build for the run's state and answers the orchestrator's outcome
+// with every field it did not set absent, never "".
+describe("runImageBuildActivity", () => {
+  beforeEach(() => {
+    runImageBuildMock.mockReset();
+  });
+
+  const params = {
+    workflow_execution_id: "exec-1",
+    state_name: "APP_IMAGE",
+    name: "app",
+    source: { tree: "repos/nuclear-notes", revision: "8139" },
+    context: ".",
+    file: "apps/web/Dockerfile",
+    platforms: ["linux/amd64"],
+    build_args: { IMAGE_SHA: "8139" },
+    destination: "nuclear-notes/app",
+    timeout: "900s",
+    tenant_id: "tenant-a",
+  };
+
+  it("sends the build in the run's tenant and answers a pushed image with its registry and digest", async () => {
+    const digest = `sha256:${"a".repeat(64)}`;
+    runImageBuildMock.mockResolvedValue({
+      outcome: "IMAGE_BUILD_OUTCOME_BUILT",
+      image: `registry.example/nuclear-notes/app@${digest}`,
+      image_id: `sha256:${"b".repeat(64)}`,
+      registry: "registry.example",
+      digest,
+      node_id: "node-1",
+      duration_ms: 61000,
+      log: "STEP 1/9",
+    });
+
+    const answer = await activitiesModule.runImageBuildActivity({
+      ...params,
+      target: "app",
+    });
+
+    expect(runImageBuildMock).toHaveBeenCalledTimes(1);
+    // The tenant rides the call's metadata, not the request.
+    const request: Record<string, unknown> = { ...params };
+    delete request.tenant_id;
+    expect(runImageBuildMock.mock.calls[0][0]).toEqual({
+      ...request,
+      target: "app",
+    });
+    expect(runImageBuildMock.mock.calls[0][1]).toBe("tenant-a");
+    expect(answer).toEqual({
+      outcome: "built",
+      image: `registry.example/nuclear-notes/app@${digest}`,
+      image_id: `sha256:${"b".repeat(64)}`,
+      registry: "registry.example",
+      digest,
+      node_id: "node-1",
+      duration_ms: 61000,
+      log: "STEP 1/9",
+    });
+  });
+
+  it("sends no target or network the state did not set", async () => {
+    runImageBuildMock.mockResolvedValue({
+      outcome: "IMAGE_BUILD_OUTCOME_BUILT",
+      image: `sha256:${"c".repeat(64)}`,
+      image_id: `sha256:${"c".repeat(64)}`,
+      registry: "",
+      digest: "",
+      node_id: "node-2",
+      duration_ms: 5,
+      log: "",
+    });
+
+    const answer = await activitiesModule.runImageBuildActivity({
+      ...params,
+      target: "",
+    });
+
+    expect(runImageBuildMock.mock.calls[0][0]).not.toHaveProperty("target");
+    expect(runImageBuildMock.mock.calls[0][0]).not.toHaveProperty("network");
+    expect(answer).toEqual({
+      outcome: "built",
+      image: `sha256:${"c".repeat(64)}`,
+      image_id: `sha256:${"c".repeat(64)}`,
+      node_id: "node-2",
+      duration_ms: 5,
+      log: "",
+    });
+  });
+
+  it.each([
+    ["IMAGE_BUILD_OUTCOME_REFUSED", "refused"],
+    ["IMAGE_BUILD_OUTCOME_FAILED", "failed"],
+    ["IMAGE_BUILD_OUTCOME_TIMED_OUT", "timed_out"],
+    ["IMAGE_BUILD_OUTCOME_UNSPECIFIED", "unspecified"],
+  ])("answers %s as '%s' with the sentence", async (wire, outcome) => {
+    runImageBuildMock.mockResolvedValue({
+      outcome: wire,
+      node_id: "node-1",
+      duration_ms: 0,
+      log: "",
+      sentence: "node node-1 is not a build host",
+    });
+
+    const answer = await activitiesModule.runImageBuildActivity(params);
+
+    expect(answer).toEqual({
+      outcome,
+      node_id: "node-1",
+      duration_ms: 0,
+      log: "",
+      sentence: "node node-1 is not a build host",
+    });
   });
 });

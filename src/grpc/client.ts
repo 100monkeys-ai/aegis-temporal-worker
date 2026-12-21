@@ -31,6 +31,8 @@ import type {
   RunImageGenerateResponse,
   RunHostActionRequest,
   RunHostActionResponse,
+  RunImageBuildRequest,
+  RunImageBuildResponse,
 } from "../types.js";
 
 // Load protobuf definition
@@ -1190,6 +1192,55 @@ class AegisRuntimeClient {
   close(): void {
     this.client.close();
     logger.info("gRPC client closed");
+  }
+
+  /**
+   * Run a workflow's ImageBuild state (AEGIS ADR-174), RunImageBuild: the
+   * orchestrator builds on its node's rootless engine and answers the
+   * outcome. Only a transport error rejects; a refusal or a failed build is
+   * an outcome.
+   */
+  async runImageBuild(
+    request: RunImageBuildRequest,
+    tenantId?: string,
+  ): Promise<RunImageBuildResponse> {
+    const token = await getServiceToken();
+    const meta = new grpc.Metadata();
+    if (token) meta.add("authorization", `Bearer ${token}`);
+    if (tenantId) {
+      meta.add("x-tenant-id", tenantId);
+    }
+    await this.waitForChannel("RunImageBuild");
+    return new Promise((resolve, reject) => {
+      this.client.RunImageBuild(
+        request,
+        meta,
+        (error: Error | null, response: RunImageBuildResponse) => {
+          if (error) {
+            logger.error(
+              {
+                error,
+                workflow_execution_id: request.workflow_execution_id,
+                state_name: request.state_name,
+              },
+              "Image build failed",
+            );
+            reject(error);
+          } else {
+            logger.info(
+              {
+                workflow_execution_id: request.workflow_execution_id,
+                state_name: request.state_name,
+                outcome: response.outcome,
+                node_id: response.node_id,
+              },
+              "Image build answered",
+            );
+            resolve(response);
+          }
+        },
+      );
+    });
   }
 }
 

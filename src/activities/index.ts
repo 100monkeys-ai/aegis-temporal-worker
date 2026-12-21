@@ -23,6 +23,9 @@ import type {
   RunImageGenerateRequest,
   RunHostActionResponse,
   RunImageGenerateResponse,
+  ImageBuildAnswer,
+  ImageBuildConfig,
+  RunImageBuildRequest,
 } from "../types.js";
 import { fetchWorkflowDefinition } from "./workflow-activities.js";
 
@@ -1494,3 +1497,76 @@ export {
   executeOutputHandlerActivity,
   fireScheduleActivity,
 };
+
+/** An image build's outcome by the short name the workflow reads. */
+const IMAGE_BUILD_OUTCOMES: Record<string, ImageBuildAnswer["outcome"]> = {
+  IMAGE_BUILD_OUTCOME_BUILT: "built",
+  IMAGE_BUILD_OUTCOME_REFUSED: "refused",
+  IMAGE_BUILD_OUTCOME_FAILED: "failed",
+  IMAGE_BUILD_OUTCOME_TIMED_OUT: "timed_out",
+};
+
+/**
+ * Run an ImageBuild state (AEGIS ADR-174) through RunImageBuild: the
+ * orchestrator builds the rendered build on its node's rootless engine and
+ * re-checks every rule the manifest's registration did. A refusal, a failed
+ * build and a timeout are answered, not thrown; only a transport error
+ * throws, so the activity's retries cover it alone. A field the state did
+ * not set is not sent, and a field the orchestrator did not set is absent
+ * from the answer, never "".
+ */
+export async function runImageBuildActivity(
+  params: Omit<ImageBuildConfig, "platforms" | "build_args"> & {
+    workflow_execution_id: string;
+    state_name: string;
+    platforms: string[];
+    build_args: Record<string, string>;
+    timeout: string;
+    tenant_id?: string;
+  },
+): Promise<ImageBuildAnswer> {
+  logger.info(
+    {
+      workflow_execution_id: params.workflow_execution_id,
+      state_name: params.state_name,
+    },
+    "Executing image build activity",
+  );
+
+  const request: RunImageBuildRequest = {
+    workflow_execution_id: params.workflow_execution_id,
+    state_name: params.state_name,
+    name: params.name,
+    source: { tree: params.source.tree, revision: params.source.revision },
+    context: params.context,
+    file: params.file,
+    platforms: params.platforms,
+    build_args: params.build_args,
+    destination: params.destination,
+    timeout: params.timeout,
+  };
+  if (params.target) request.target = params.target;
+  if (params.network) request.network = params.network;
+
+  const response = await aegisRuntimeClient.runImageBuild(
+    request,
+    params.tenant_id || undefined,
+  );
+
+  const answer: ImageBuildAnswer = {
+    outcome: IMAGE_BUILD_OUTCOMES[response.outcome] ?? "unspecified",
+    node_id: response.node_id ?? "",
+    duration_ms: Number(response.duration_ms ?? 0),
+    log: response.log ?? "",
+  };
+  for (const key of [
+    "image",
+    "image_id",
+    "registry",
+    "digest",
+    "sentence",
+  ] as const) {
+    if (response[key]) answer[key] = response[key];
+  }
+  return answer;
+}
