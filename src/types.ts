@@ -212,6 +212,45 @@ export interface ConcurrencySpec {
 }
 
 /**
+ * A container state's service (AEGIS ADR-169, Update of 2026-12-19, where a
+ * service is declared): a container on the run's service network, reached by
+ * the state's steps only under a `network.peers` rule. `env` holds templates
+ * over the blackboard; `network` is in the step request's wire form.
+ */
+export interface ContainerServiceSpec {
+  name: string;
+  image: string;
+  env?: Record<string, string>;
+  command?: string[];
+  ports: number[];
+  registry_credentials?: string;
+  network?: NetworkPolicy;
+}
+
+/** gRPC request for StartStateServices: the services already rendered. */
+export interface StartStateServicesRequest {
+  execution_id: string;
+  state_name: string;
+  tenant_id?: string;
+  services: Array<{
+    name: string;
+    image: string;
+    env: Record<string, string>;
+    command: string[];
+    ports: number[];
+    registry_credentials: string;
+    network?: NetworkPolicy;
+  }>;
+}
+
+/** gRPC request for StopStateServices. */
+export interface StopStateServicesRequest {
+  execution_id: string;
+  state_name: string;
+  tenant_id?: string;
+}
+
+/**
  * Judge configuration for per-state validation (ADR-016, ADR-049)
  */
 export interface JudgeConfig {
@@ -231,6 +270,10 @@ export interface WorkflowState {
 
   /** A concurrency group held only while this state runs (E4 item 1). */
   concurrency?: ConcurrencySpec;
+
+  /** A container state's services, started before its steps and stopped
+   *  when it ends (AEGIS ADR-169, Update of 2026-12-19). */
+  services?: ContainerServiceSpec[];
 
   // Agent-specific fields
   agent?: string;

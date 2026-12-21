@@ -167,6 +167,79 @@ function containerRunActivities(boundSeconds: number) {
   });
 }
 
+/**
+ * The activity that removes a state's services: short, retried, and run even
+ * when the state is cancelled, so a cancelled run leaves no database running.
+ */
+const { stopStateServicesActivity } = proxyActivities<typeof activities>({
+  startToCloseTimeout: "2 minutes",
+  retry: { maximumAttempts: 5 },
+});
+
+/**
+ * Run `step` with the state's services (AEGIS ADR-169, Update of 2026-12-19,
+ * where a service is declared): they start before the state's steps, which
+ * start once every declared port accepts a connection, and they are removed
+ * when the state ends, whatever its outcome. A service that does not start
+ * fails the state with "service <name> of state <STATE> did not start:
+ * <reason>".
+ */
+async function withStateServices<T>(
+  state: WorkflowState,
+  stateName: string,
+  blackboard: Blackboard,
+  executionId: string,
+  bound: StateBound,
+  step: () => Promise<T>,
+): Promise<T> {
+  if (!state.services || state.services.length === 0) return await step();
+  const ids = {
+    execution_id: executionId,
+    state_name: stateName,
+    tenant_id: (blackboard.tenant_id as string | undefined) || undefined,
+  };
+  const services = state.services.map((service) => ({
+    name: service.name,
+    image: service.image,
+    env: Object.fromEntries(
+      Object.entries(service.env ?? {}).map(([k, v]) => [
+        k,
+        renderTemplate(String(v), blackboard),
+      ]),
+    ),
+    command: service.command ?? [],
+    ports: service.ports,
+    registry_credentials: service.registry_credentials ?? "",
+    ...(service.network ? { network: service.network } : {}),
+  }));
+  try {
+    try {
+      await containerRunActivities(bound.seconds).startStateServicesActivity({
+        ...ids,
+        services,
+      });
+    } catch (error) {
+      throw new Error(innermostMessage(error));
+    }
+    return await step();
+  } finally {
+    await CancellationScope.nonCancellable(() =>
+      stopStateServicesActivity(ids),
+    );
+  }
+}
+
+/** The message of an error's innermost cause: an activity's own reason. */
+function innermostMessage(error: unknown): string {
+  let message = error instanceof Error ? error.message : String(error);
+  let current: unknown = error;
+  for (let depth = 0; depth < 10 && current instanceof Error; depth++) {
+    if (current.message) message = current.message;
+    current = current.cause;
+  }
+  return message;
+}
+
 /** The time a container step's activity is given beyond its state's bound. */
 const CONTAINER_RUN_MARGIN_SECONDS = 60;
 
@@ -1321,16 +1394,24 @@ async function runAegisWorkflow(
           try {
             await emit("WorkflowStateEntered", { state_name: stateName });
             return await runWithinStateTimeout(state, stateName, (bound) =>
-              executeState(
+              withStateServices(
                 state,
                 stateName,
                 blackboard,
-                emit,
                 executionId,
-                humanSignal,
-                Object.keys(definition.states),
                 bound,
-                security_context_name,
+                () =>
+                  executeState(
+                    state,
+                    stateName,
+                    blackboard,
+                    emit,
+                    executionId,
+                    humanSignal,
+                    Object.keys(definition.states),
+                    bound,
+                    security_context_name,
+                  ),
               ),
             );
           } finally {

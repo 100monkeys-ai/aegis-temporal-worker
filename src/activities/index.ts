@@ -26,6 +26,8 @@ import type {
   ImageBuildAnswer,
   ImageBuildConfig,
   RunImageBuildRequest,
+  StartStateServicesRequest,
+  StopStateServicesRequest,
 } from "../types.js";
 import { fetchWorkflowDefinition } from "./workflow-activities.js";
 
@@ -1474,8 +1476,42 @@ export async function executeParallelContainerRunActivity(params: {
   };
 }
 
+/**
+ * Start a container state's services before its steps (AEGIS ADR-169, Update
+ * of 2026-12-19, where a service is declared). A service that does not start
+ * fails the state with the orchestrator's reason, "service <name> of state
+ * <STATE> did not start: <reason>", and is not retried: the orchestrator has
+ * removed every service of the state by then.
+ */
+export async function startStateServicesActivity(
+  params: StartStateServicesRequest,
+): Promise<{ services: Array<{ name: string; address: string }> }> {
+  try {
+    return await aegisRuntimeClient.startStateServices(params);
+  } catch (error) {
+    const grpcError = error as { code?: number; details?: string };
+    // FAILED_PRECONDITION and INVALID_ARGUMENT are answers, not transport errors.
+    if (grpcError.code === 9 || grpcError.code === 3) {
+      throw ApplicationFailure.nonRetryable(
+        grpcError.details ?? String(error),
+        "StateServicesNotStarted",
+      );
+    }
+    throw error;
+  }
+}
+
+/** Remove a container state's services when it ends, whatever its outcome. */
+export async function stopStateServicesActivity(
+  params: StopStateServicesRequest,
+): Promise<{ removed: number }> {
+  return await aegisRuntimeClient.stopStateServices(params);
+}
+
 // Ensure all activities are exported for Temporal Worker
 export const activities = {
+  startStateServicesActivity,
+  stopStateServicesActivity,
   executeAgentActivity,
   agentRunLimitSecondsActivity,
   validateOutputActivity,

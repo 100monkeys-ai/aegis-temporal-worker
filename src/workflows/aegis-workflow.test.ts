@@ -15,6 +15,8 @@ const { activityMocks, terminalActivityMocks, executeAgentRpcMock } =
         publishEventActivity: vi.fn(),
         executeContainerRunActivity: vi.fn(),
         executeParallelContainerRunActivity: vi.fn(),
+        startStateServicesActivity: vi.fn(),
+        stopStateServicesActivity: vi.fn(),
         executeOutputHandlerActivity: vi.fn(),
         runRepositoryActionActivity: vi.fn(),
         runImageGenerateActivity: vi.fn(),
@@ -179,6 +181,141 @@ describe("aegis_workflow container orchestration behavior", () => {
 
     expect(result.status).toBe("failed");
     expect(result.error).toContain("kind: ContainerRun");
+  });
+
+  // AEGIS ADR-169, Update of 2026-12-19 (where a service is declared).
+  describe("a container state's services", () => {
+    const withPostgres = () =>
+      baseDefinition(
+        {
+          TEST: {
+            kind: "ContainerRun",
+            container_run_name: "test",
+            container_run_image: "node:24",
+            container_run_command: ["npm", "test"],
+            services: [
+              {
+                name: "postgres",
+                image: "pgvector/pgvector:pg18",
+                env: { POSTGRES_PASSWORD: "{{input.password}}" },
+                ports: [5432],
+              },
+            ],
+            transitions: [],
+          },
+        },
+        "TEST",
+      );
+
+    it("starts them before the step, rendered, and stops them after", async () => {
+      activityMocks.fetchWorkflowDefinition.mockResolvedValue(withPostgres());
+      const order: string[] = [];
+      activityMocks.startStateServicesActivity.mockImplementation(async () => {
+        order.push("start");
+        return { services: [{ name: "postgres", address: "10.1.0.2" }] };
+      });
+      activityMocks.executeContainerRunActivity.mockImplementation(async () => {
+        order.push("step");
+        return {
+          exit_code: 0,
+          stdout: "",
+          stderr: "",
+          duration_ms: 1,
+          attempts: 1,
+        };
+      });
+      activityMocks.stopStateServicesActivity.mockImplementation(async () => {
+        order.push("stop");
+        return { removed: 1 };
+      });
+
+      const result = await aegis_workflow({
+        workflow_id: "wf-1",
+        input: { password: "s3cret" },
+      });
+
+      expect(result.status).toBe("completed");
+      expect(order).toEqual(["start", "step", "stop"]);
+      const started = activityMocks.startStateServicesActivity.mock.calls[0][0];
+      expect(started.state_name).toBe("TEST");
+      expect(started.services).toEqual([
+        {
+          name: "postgres",
+          image: "pgvector/pgvector:pg18",
+          env: { POSTGRES_PASSWORD: "s3cret" },
+          command: [],
+          ports: [5432],
+          registry_credentials: "",
+        },
+      ]);
+      expect(
+        activityMocks.stopStateServicesActivity.mock.calls[0][0],
+      ).toMatchObject({
+        state_name: "TEST",
+      });
+    });
+
+    it("stops them when the step fails", async () => {
+      activityMocks.fetchWorkflowDefinition.mockResolvedValue(withPostgres());
+      activityMocks.startStateServicesActivity.mockResolvedValue({
+        services: [],
+      });
+      activityMocks.executeContainerRunActivity.mockRejectedValue(
+        new Error("the engine is gone"),
+      );
+      activityMocks.stopStateServicesActivity.mockResolvedValue({ removed: 1 });
+
+      const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+      expect(result.status).toBe("failed");
+      expect(activityMocks.stopStateServicesActivity).toHaveBeenCalledTimes(1);
+    });
+
+    it("fails the state with the service's reason and runs no step when one does not start", async () => {
+      activityMocks.fetchWorkflowDefinition.mockResolvedValue(withPostgres());
+      const cause = new Error(
+        "service postgres of state TEST did not start: exited with code 1",
+      );
+      activityMocks.startStateServicesActivity.mockRejectedValue(
+        Object.assign(new Error("Activity task failed"), { cause }),
+      );
+      activityMocks.stopStateServicesActivity.mockResolvedValue({ removed: 0 });
+
+      const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+      expect(result.status).toBe("failed");
+      expect(result.error).toBe(
+        "service postgres of state TEST did not start: exited with code 1",
+      );
+      expect(activityMocks.executeContainerRunActivity).not.toHaveBeenCalled();
+      expect(activityMocks.stopStateServicesActivity).toHaveBeenCalledTimes(1);
+    });
+
+    it("asks for nothing when a state declares none", async () => {
+      activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+        baseDefinition({
+          BUILD: {
+            kind: "ContainerRun",
+            container_run_name: "build",
+            container_run_image: "rust:1.75",
+            container_run_command: ["cargo", "build"],
+            transitions: [],
+          },
+        }),
+      );
+      activityMocks.executeContainerRunActivity.mockResolvedValue({
+        exit_code: 0,
+        stdout: "",
+        stderr: "",
+        duration_ms: 1,
+        attempts: 1,
+      });
+
+      await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+      expect(activityMocks.startStateServicesActivity).not.toHaveBeenCalled();
+      expect(activityMocks.stopStateServicesActivity).not.toHaveBeenCalled();
+    });
   });
 
   it("stores ContainerRun output shape with nested output object for blackboard templates", async () => {

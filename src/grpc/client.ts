@@ -23,6 +23,8 @@ import type {
   StoreTrajectoryPatternResponse,
   ExecuteContainerRunRequest,
   ExecuteContainerRunResponse,
+  StartStateServicesRequest,
+  StopStateServicesRequest,
   InvokeOutputHandlerRequest,
   InvokeOutputHandlerResponse,
   RunRepositoryActionRequest,
@@ -932,6 +934,48 @@ class AegisRuntimeClient {
           }
         },
       );
+    });
+  }
+
+  /**
+   * Start a container state's services and answer once their ports accept
+   * connections (AEGIS ADR-169, Update of 2026-12-19, where a service is
+   * declared).
+   */
+  async startStateServices(
+    request: StartStateServicesRequest,
+  ): Promise<{ services: Array<{ name: string; address: string }> }> {
+    return this.stateServicesCall("StartStateServices", request);
+  }
+
+  /** Remove a container state's services when it ends. */
+  async stopStateServices(
+    request: StopStateServicesRequest,
+  ): Promise<{ removed: number }> {
+    return this.stateServicesCall("StopStateServices", request);
+  }
+
+  private async stateServicesCall<T>(
+    method: "StartStateServices" | "StopStateServices",
+    request: { state_name: string; tenant_id?: string },
+  ): Promise<T> {
+    const token = await getServiceToken();
+    const meta = new grpc.Metadata();
+    if (token) meta.add("authorization", `Bearer ${token}`);
+    if (request.tenant_id) meta.add("x-tenant-id", request.tenant_id);
+    await this.waitForChannel(method);
+    return new Promise((resolve, reject) => {
+      this.client[method](request, meta, (error: Error | null, response: T) => {
+        if (error) {
+          logger.error(
+            { error, state_name: request.state_name },
+            `${method} failed`,
+          );
+          reject(error);
+        } else {
+          resolve(response);
+        }
+      });
     });
   }
 
