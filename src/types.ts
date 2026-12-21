@@ -100,6 +100,28 @@ export interface ContainerRunConfig {
   /** The step's network policy as it runs, in the request's wire form
    *  (AEGIS ADR-169 D1, D10); absent: no network. */
   network?: NetworkPolicy;
+  /** The step's dependency cache (AEGIS ADR-050 E7). */
+  cache?: StepCache;
+  /** The step's run artifacts (AEGIS ADR-050 E8). */
+  artifacts?: StepArtifacts;
+}
+
+/**
+ * A step's dependency cache (AEGIS ADR-050, Update of 2026-12-21, E7): `key`
+ * and each of `restore_keys` are templates the worker renders when the step
+ * starts.
+ */
+export interface StepCache {
+  key: string;
+  restore_keys?: string[];
+  paths: string[];
+}
+
+/** A step's run artifacts (AEGIS ADR-050, Update of 2026-12-21, E8). */
+export interface StepArtifacts {
+  name: string;
+  paths: string[];
+  expire_in?: string;
 }
 
 /**
@@ -139,6 +161,10 @@ export interface ExecuteContainerRunRequest {
   workflow_execution_id?: string;
   /** The step's network policy (AEGIS ADR-169); absent: no network. */
   network?: NetworkPolicy;
+  /** The step's cache, its keys rendered (AEGIS ADR-050 E7). */
+  cache?: StepCache;
+  /** The step's run artifacts (AEGIS ADR-050 E8). */
+  artifacts?: StepArtifacts;
 }
 
 /**
@@ -151,6 +177,12 @@ export interface ExecuteContainerRunResponse {
   stderr: string;
   duration_ms: number;
   attempts: number;
+  /** The cache key restored before the step; empty when none was (E7). */
+  cache_restored_key?: string;
+  /** Whether the step's cache was saved after it (E7). */
+  cache_saved?: boolean;
+  /** Whether the step's artifacts were kept (E8). */
+  artifacts_kept?: boolean;
 }
 
 /**
@@ -274,6 +306,10 @@ export interface WorkflowState {
   /** A container state's services, started before its steps and stopped
    *  when it ends (AEGIS ADR-169, Update of 2026-12-19). */
   services?: ContainerServiceSpec[];
+  /** A ContainerRun state's dependency cache (AEGIS ADR-050 E7). */
+  cache?: StepCache;
+  /** A ContainerRun state's run artifacts (AEGIS ADR-050 E8). */
+  artifacts?: StepArtifacts;
 
   // Agent-specific fields
   agent?: string;
@@ -1039,6 +1075,8 @@ export interface ContainerRunStateResult {
     stderr: string;
     duration_ms: number;
     attempts: number;
+    /** What became of the step's cache (AEGIS ADR-050 E7 item 8). */
+    cache?: { restored_key: string | null; saved: boolean };
   };
   exit_code: number;
   stdout: string;

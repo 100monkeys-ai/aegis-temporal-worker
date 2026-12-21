@@ -184,6 +184,133 @@ describe("aegis_workflow container orchestration behavior", () => {
   });
 
   // AEGIS ADR-169, Update of 2026-12-19 (where a service is declared).
+  describe("a step's cache and artifacts", () => {
+    const ok = {
+      exit_code: 0,
+      stdout: "",
+      stderr: "",
+      duration_ms: 1,
+      attempts: 1,
+      cache_restored_key: "npm-abc",
+      cache_saved: false,
+      artifacts_kept: true,
+    };
+
+    it("sends a ContainerRun state's cache with its keys rendered, and its artifacts", async () => {
+      activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+        baseDefinition(
+          {
+            TEST: {
+              kind: "ContainerRun",
+              container_run_name: "test",
+              container_run_image: "node:24",
+              container_run_command: ["npm", "test"],
+              cache: {
+                key: "npm-{{input.lock}}",
+                restore_keys: ["npm-"],
+                paths: ["/root/.npm"],
+              },
+              artifacts: {
+                name: "report",
+                paths: ["/out/report"],
+                expire_in: "7d",
+              },
+              transitions: [],
+            },
+          },
+          "TEST",
+        ),
+      );
+      activityMocks.executeContainerRunActivity.mockResolvedValue(ok);
+
+      const result = await aegis_workflow({
+        workflow_id: "wf-1",
+        input: { lock: "abc" },
+      });
+
+      expect(result.status).toBe("completed");
+      const sent = activityMocks.executeContainerRunActivity.mock.calls[0][0];
+      expect(sent.cache).toEqual({
+        key: "npm-abc",
+        restore_keys: ["npm-"],
+        paths: ["/root/.npm"],
+      });
+      expect(sent.artifacts).toEqual({
+        name: "report",
+        paths: ["/out/report"],
+        expire_in: "7d",
+      });
+    });
+
+    it("reports what became of the cache in the state's result", async () => {
+      activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+        baseDefinition(
+          {
+            TEST: {
+              kind: "ContainerRun",
+              container_run_name: "test",
+              container_run_image: "node:24",
+              container_run_command: ["npm", "test"],
+              cache: { key: "npm-abc", paths: ["/root/.npm"] },
+              transitions: [],
+            },
+          },
+          "TEST",
+        ),
+      );
+      activityMocks.executeContainerRunActivity.mockResolvedValue(ok);
+
+      const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+      expect(result.status).toBe("completed");
+      expect(result.blackboard?.TEST?.output?.cache).toEqual({
+        restored_key: "npm-abc",
+        saved: false,
+      });
+    });
+
+    it("sends each parallel step's cache with its keys rendered", async () => {
+      activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+        baseDefinition(
+          {
+            TEST: {
+              kind: "ParallelContainerRun",
+              parallel_container_steps: [
+                {
+                  name: "lint",
+                  image: "node:24",
+                  command: ["npm", "run", "lint"],
+                  cache: {
+                    key: "npm-{{input.lock}}",
+                    restore_keys: ["npm-"],
+                    paths: ["/root/.npm"],
+                  },
+                },
+              ],
+              transitions: [],
+            },
+          },
+          "TEST",
+        ),
+      );
+      activityMocks.executeParallelContainerRunActivity.mockResolvedValue({
+        results: [{ name: "lint", ...ok }],
+        all_succeeded: true,
+        any_succeeded: true,
+      });
+
+      await aegis_workflow({ workflow_id: "wf-1", input: { lock: "abc" } });
+
+      const sent =
+        activityMocks.executeParallelContainerRunActivity.mock.calls[0][0];
+      expect(sent.steps[0].cache).toEqual({
+        key: "npm-abc",
+        restore_keys: ["npm-"],
+        paths: ["/root/.npm"],
+      });
+    });
+  });
+
   describe("a container state's services", () => {
     const withPostgres = () =>
       baseDefinition(

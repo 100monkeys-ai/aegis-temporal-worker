@@ -25,9 +25,24 @@ import type {
   ContainerResources,
   TemporalWorkflowDefinition,
   ImageBuildAnswer,
+  StepCache,
 } from "../types.js";
 import * as activities from "../activities/index.js";
 import { RunGroups } from "./concurrency-group.js";
+
+/** A step's cache, its keys rendered against the blackboard (AEGIS ADR-050,
+ *  Update of 2026-12-21, E7 item 1). */
+function renderStepCache(
+  cache: StepCache | undefined,
+  render: (text: string) => string,
+): StepCache | undefined {
+  if (!cache) return undefined;
+  return {
+    key: render(cache.key),
+    restore_keys: (cache.restore_keys ?? []).map(render),
+    paths: cache.paths,
+  };
+}
 
 // Proxy activities
 const agentActivities = proxyActivities<typeof activities>({
@@ -2217,6 +2232,10 @@ async function executeState(
         security_context_name: securityContextName,
         workflow_execution_id: executionId,
         network: state.container_run_network,
+        cache: renderStepCache(state.cache, (text) =>
+          renderTemplate(text, blackboard),
+        ),
+        artifacts: state.artifacts,
       });
 
       if (crResult.exit_code === 0) {
@@ -2246,6 +2265,14 @@ async function executeState(
           stderr: crResult.stderr,
           duration_ms: crResult.duration_ms,
           attempts: crResult.attempts,
+          ...(state.cache
+            ? {
+                cache: {
+                  restored_key: crResult.cache_restored_key || null,
+                  saved: crResult.cache_saved ?? false,
+                },
+              }
+            : {}),
         },
         exit_code: crResult.exit_code,
         stdout: crResult.stdout,
@@ -2322,6 +2349,10 @@ async function executeState(
         registry_credentials: step.registry_credentials,
         shell: step.shell,
         network: step.network,
+        cache: renderStepCache(step.cache, (text) =>
+          renderTemplate(text, blackboard),
+        ),
+        artifacts: step.artifacts,
       }));
 
       // One event per step (AEGIS ADR-170): each step started, then each
