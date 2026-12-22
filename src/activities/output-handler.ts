@@ -54,5 +54,14 @@ export async function executeOutputHandlerActivity(
     "[OutputHandler] Handler completed successfully",
   );
 
+  // AEGIS DEC-103 CLAUSE-857 (ADR-103 D2): a webhook records its delivery
+  // and leaves the state's output unchanged. Only an agent, container or
+  // mcp_tool handler's result becomes the output. The orchestrator answers a
+  // webhook with an empty result, which is not null and would replace the
+  // output with "".
+  if (config.type === "webhook") {
+    return null;
+  }
+
   return response.result ?? null;
 }

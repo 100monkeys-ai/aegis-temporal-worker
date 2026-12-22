@@ -115,6 +115,35 @@ describe("executeOutputHandlerActivity", () => {
     ).rejects.toThrow("grpc unavailable");
   });
 
+  it("a webhook handler leaves the state output unchanged: its reply is never the output", async () => {
+    // AEGIS DEC-103 CLAUSE-857 (ADR-103 D2): a webhook records the response
+    // status and leaves the output unchanged. The orchestrator answers a
+    // webhook with an empty result, and an empty string is not null, so the
+    // workflow replaced the state's output with "".
+    for (const result of ["", "a body the endpoint sent"]) {
+      invokeOutputHandlerMock.mockResolvedValue({
+        success: true,
+        result,
+        error: "",
+      });
+
+      await expect(
+        executeOutputHandlerActivity({
+          executionId: "exec-5",
+          workflowExecutionId: "wf-exec-5",
+          tenantId: "tenant-abc",
+          finalOutput: "the state's own output",
+          handlerConfigJson: JSON.stringify({
+            type: "webhook",
+            url: "https://example.com/hook",
+            required: true,
+          }),
+          intent: "",
+        }),
+      ).resolves.toBeNull();
+    }
+  });
+
   it("resolves without throwing on successful response", async () => {
     invokeOutputHandlerMock.mockResolvedValue({
       success: true,
