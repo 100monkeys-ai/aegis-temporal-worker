@@ -29,6 +29,7 @@ import type {
 } from "../types.js";
 import * as activities from "../activities/index.js";
 import { RunGroups } from "./concurrency-group.js";
+import { customTransitionTemplate } from "./custom-expression.js";
 import {
   buildHostQueue,
   stateImageTexts,
@@ -2780,7 +2781,10 @@ async function evaluateCondition(
     case "custom":
       if (!t.expression) return false;
       try {
-        const tmpl = `{{#if ${t.expression}}}true{{else}}false{{/if}}`;
+        // ITEM-1467: the expression is one parameter of this block, never
+        // template source; one that is not evaluates false.
+        const tmpl = customTransitionTemplate(t.expression);
+        if (tmpl === null) return false;
         return (
           renderTemplate(tmpl, { ...bb, state_output: output }).trim() ===
           "true"

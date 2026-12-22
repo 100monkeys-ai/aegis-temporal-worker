@@ -12,6 +12,7 @@ import { config } from "./config.js";
 import { logger } from "./logger.js";
 import { database } from "./database.js";
 import type { TemporalWorkflowDefinition } from "./types.js";
+import { customExpressionErrors } from "./workflows/custom-expression.js";
 
 const app = express();
 
@@ -60,6 +61,16 @@ app.post("/register-workflow", async (req: Request, res: Response) => {
         error: "Invalid workflow definition",
         message:
           "Missing required fields: workflow_id, tenant_id, name, version, or states",
+      });
+    }
+
+    // ITEM-1467: a custom transition's expression must be one Handlebars
+    // expression, never template source spliced into the worker's template.
+    const expressionErrors = customExpressionErrors(definition.states);
+    if (expressionErrors.length > 0) {
+      return res.status(400).json({
+        error: "Invalid workflow definition",
+        message: expressionErrors.join("; "),
       });
     }
 
