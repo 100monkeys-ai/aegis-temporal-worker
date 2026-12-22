@@ -509,9 +509,11 @@ Handlebars.registerHelper("keys", (obj: any) => {
 
 /**
  * The keys the `update_blackboard` action never writes: each is set by the
- * interpreter when the blackboard is built and read by it or by the
- * templates. A state's name is reserved as well, because the state's result
- * is stored under it.
+ * interpreter when the blackboard is built (`repository` when the run holds
+ * one, `human` when a Human state answers) and read by it or by the
+ * templates. They are the orchestrator's `RESERVED_STATE_NAMES`, which
+ * registration refuses as state names (AEGIS ITEM-46). A state's name is
+ * reserved as well, because the state's result is stored under it.
  */
 const RESERVED_BLACKBOARD_KEYS: ReadonlySet<string> = new Set([
   "input",
@@ -520,6 +522,8 @@ const RESERVED_BLACKBOARD_KEYS: ReadonlySet<string> = new Set([
   "attachments",
   "workflow",
   "blackboard",
+  "human",
+  "repository",
 ]);
 
 /**

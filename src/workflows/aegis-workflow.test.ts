@@ -5002,6 +5002,8 @@ describe("an Action state runs the workflow's own operation", () => {
     "attachments",
     "workflow",
     "blackboard",
+    "human",
+    "repository",
     "SEED",
     "RECONCILE",
   ])(
@@ -5029,6 +5031,30 @@ describe("an Action state runs the workflow's own operation", () => {
       expect(result.blackboard?.SEED).toBeUndefined();
     },
   );
+
+  // AEGIS ITEM-46 (ADR-015 clause 3, ADR-019 clause 1): registration refuses a
+  // state named after a blackboard key, so a state's output never replaces
+  // the caller's intent. A workflow with ordinary state names renders the
+  // caller's intent unchanged after a state has run and written its output.
+  it("renders {{intent}} as the caller's intent after a state with an ordinary name has run", async () => {
+    const definition = seedDefinition();
+    definition.states.RECONCILE.input = "the caller asked: {{intent}}";
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(definition);
+
+    const result = await aegis_workflow({
+      workflow_id: "wf-1",
+      input: { mailbox: "jeshua@100monkeys.ai" },
+      intent: "triage the inbox",
+    });
+
+    expect(result.status).toBe("completed");
+    const call = activityMocks.executeAgentActivity.mock.calls[0][0];
+    expect(call.input).toBe("the caller asked: triage the inbox");
+    expect(call.intent).toBe("triage the inbox");
+    expect(result.blackboard?.SEED).toEqual(
+      expect.objectContaining({ status: "success" }),
+    );
+  });
 
   it.each([
     ["repository_diff", "diff", undefined, undefined],
