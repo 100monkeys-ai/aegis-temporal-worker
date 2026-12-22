@@ -515,11 +515,49 @@ describe("aegis_workflow container orchestration behavior", () => {
     const build = result.blackboard?.BUILD;
 
     expect(result.status).toBe("completed");
-    expect(activityMocks.fetchWorkflowDefinition).toHaveBeenCalledWith("wf-1");
+    expect(activityMocks.fetchWorkflowDefinition).toHaveBeenCalledWith(
+      "wf-1",
+      "",
+    );
     expect(build?.status).toBe("success");
     expect(build?.output?.exit_code).toBe(0);
     expect(build?.output?.stdout).toBe("build-ok");
     expect(build?.exit_code).toBe(0);
+  });
+
+  // AEGIS ITEM-93: a run, a Subworkflow's child run included (it is started
+  // with the parent's tenant), loads its definition within its own tenant.
+  it("fetches the definition within the run's tenant", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue({
+      ...baseDefinition({
+        BUILD: {
+          kind: "ContainerRun",
+          container_run_name: "build",
+          container_run_image: "rust:1.75",
+          container_run_command: ["cargo", "build"],
+          transitions: [],
+        },
+      }),
+      tenant_id: "tenant-a",
+    });
+    activityMocks.executeContainerRunActivity.mockResolvedValue({
+      exit_code: 0,
+      stdout: "",
+      stderr: "",
+      duration_ms: 1,
+      attempts: 1,
+    });
+
+    await aegis_workflow({
+      workflow_id: "wf-1",
+      input: {},
+      tenant_id: "tenant-a",
+    });
+
+    expect(activityMocks.fetchWorkflowDefinition).toHaveBeenCalledWith(
+      "wf-1",
+      "tenant-a",
+    );
   });
 
   it("routes on_success using container exit code 0", async () => {

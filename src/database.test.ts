@@ -64,3 +64,33 @@ describe("Database.saveWorkflowDefinition", () => {
     ]);
   });
 });
+
+// AEGIS ITEM-93: a run loads a definition only within its own tenant, or a
+// global one (AEGIS ADR-076), never another tenant's by its id alone.
+describe("Database.getWorkflowDefinitionForTenant", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.resetModules();
+    vi.stubEnv("DATABASE_URL", "postgresql://aegis:aegis@localhost:5432/aegis");
+  });
+
+  it("selects the definition within the tenant or the global scope", async () => {
+    const { Database } = await import("./database.js");
+
+    queryMock.mockResolvedValueOnce({ rows: [] });
+
+    const database = new Database();
+    const definition = await database.getWorkflowDefinitionForTenant(
+      "wf-b",
+      "tenant-a",
+    );
+
+    expect(definition).toBeNull();
+    expect(queryMock).toHaveBeenCalledTimes(1);
+    const [sql, params] = queryMock.mock.calls[0] as [string, unknown[]];
+    expect(sql).toContain("workflow_id = $1");
+    expect(sql).toContain("tenant_id = $2");
+    expect(sql).toContain("scope = 'global'");
+    expect(params).toEqual(["wf-b", "tenant-a"]);
+  });
+});

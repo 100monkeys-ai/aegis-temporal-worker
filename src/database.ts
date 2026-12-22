@@ -132,6 +132,33 @@ export class Database {
   }
 
   /**
+   * Load a workflow definition by ID as a run of `tenantId` may see it: the
+   * tenant's own or a global one (AEGIS ADR-076). Another tenant's definition
+   * answers null, so no run loads it by its id alone (AEGIS ITEM-93).
+   */
+  async getWorkflowDefinitionForTenant(
+    workflowId: string,
+    tenantId: string,
+  ): Promise<TemporalWorkflowDefinition | null> {
+    const query =
+      "SELECT definition FROM workflow_definitions WHERE workflow_id = $1 AND (tenant_id = $2 OR scope = 'global')";
+
+    try {
+      const result = await this.pool.query(query, [workflowId, tenantId]);
+      if (result.rows.length === 0) {
+        return null;
+      }
+      return result.rows[0].definition as TemporalWorkflowDefinition;
+    } catch (error) {
+      logger.error(
+        { error, workflow_id: workflowId, tenant_id: tenantId },
+        "Failed to load workflow definition",
+      );
+      throw error;
+    }
+  }
+
+  /**
    * Load all workflow definitions
    * Called on worker startup to register all workflows
    */

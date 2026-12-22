@@ -1178,8 +1178,10 @@ async function runAegisWorkflow(
 
   await emit("WorkflowExecutionStarted");
 
-  // 1. Fetch Definition
-  const definition = await fetchWorkflowDefinition(workflow_id);
+  // 1. Fetch Definition, within the run's tenant (AEGIS ITEM-93): a child
+  // run is started with its parent's tenant, so a Subworkflow reaches only
+  // that tenant's workflows and global ones.
+  const definition = await fetchWorkflowDefinition(workflow_id, tenant_id ?? "");
   workflowId = definition.workflow_id;
 
   // ADR-087: Resolve tenant_id early — needed for workspace provisioning
