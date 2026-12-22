@@ -110,6 +110,10 @@ spec:
         transitions: []
 
       # ---- test: Test -----------------------------------------------------
+      # src/platform/platform.test.ts runs openssl, which GitHub's runner has
+      # and node:24-slim has not, so it is installed first. Debian's apt reads
+      # deb.debian.org over http, port 80: the slim image has no CA
+      # certificates, and apt checks each package against its signed index.
       TEST:
         kind: ContainerRun
         name: Test
@@ -119,6 +123,8 @@ spec:
         command:
           - |
             set -eu
+            apt-get update
+            apt-get install -y --no-install-recommends openssl
             cp -a /workspace/. /src/ && cd /src
             npm ci
             npm test
@@ -132,6 +138,7 @@ spec:
         network:
           egress:
             - preset: npm
+            - { host: deb.debian.org, ports: [80], protocol: http }
         transitions: []
 
       # ---- image: Image ---------------------------------------------------

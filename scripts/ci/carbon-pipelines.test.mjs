@@ -156,3 +156,31 @@ test("every image is pulled from ghcr.io/100monkeys-ai/, and every Node image is
     }
   }
 });
+
+// The lines of one state of a pipeline, after its key until the next line
+// indented as a state is (the next state, or the comment above it).
+function stateText(name, state) {
+  const text = lines(pipeline(name));
+  const start = text.indexOf(`      ${state}:`);
+  assert.ok(start >= 0, `${name} has the state ${state}`);
+  const out = [];
+  for (const line of text.slice(start + 1)) {
+    if (/^ {0,6}\S/.test(line)) break;
+    out.push(line);
+  }
+  return out.join("\n");
+}
+
+// GitHub's runner has openssl and node:24-slim has none: a test that runs it
+// fails in TEST unless TEST installs it. Debian's apt reads deb.debian.org
+// over http, port 80, as the slim image has no CA certificates; apt checks
+// each package against its signed index.
+test(`${CI}: TEST installs openssl when a test runs it`, () => {
+  const runsOpenssl = readdirSync(join(root, "src"), { recursive: true })
+    .filter((file) => file.endsWith(".test.ts"))
+    .some((file) => /execFileSync\(\s*"openssl"/.test(read(join("src", file))));
+  if (!runsOpenssl) return;
+  const state = stateText(CI, "TEST");
+  assert.match(state, /^\s+apt-get install -y --no-install-recommends openssl$/m);
+  assert.match(state, /^\s+- \{ host: deb\.debian\.org, ports: \[80\], protocol: http \}$/m);
+});
