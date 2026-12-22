@@ -7360,3 +7360,220 @@ describe("the ephemeral workspace of a cancelled run is destroyed (ADR-087 D4)",
     expect(destroyed).toEqual(["vol-1"]);
   });
 });
+
+// AEGIS ADR-087 D2 (aegis-architecture ITEM-104): the intent-to-execution
+// pipeline as the orchestrator sends `builtin-intent-to-execution` to the
+// worker: WRITE_CODE, VALIDATE_CODE (a custom `valid` route to EXECUTE_CODE,
+// back to WRITE_CODE otherwise), EXECUTE_CODE, and the terminal WRITE_FAILED
+// and EXECUTION_FAILED that say `outcome: failed`. A success, a validator
+// retry, a visit-limit termination and both failure ends.
+describe("the intent-to-execution pipeline (ADR-087 D2)", () => {
+  const pipeline = (): TemporalWorkflowDefinition => ({
+    ...baseDefinition(
+      {
+        WRITE_CODE: {
+          kind: "Agent",
+          agent: "aegis-python-executor-agent",
+          input: "write /workspace/solution.py",
+          max_state_visits: 3,
+          transitions: [
+            { condition: "on_success", target: "VALIDATE_CODE" },
+            { condition: "on_failure", target: "WRITE_FAILED" },
+          ],
+        },
+        VALIDATE_CODE: {
+          kind: "Agent",
+          agent: "aegis-code-validator-agent",
+          input: "validate /workspace/solution.py",
+          max_state_visits: 3,
+          transitions: [
+            {
+              condition: "custom",
+              expression: "state_output.output.valid",
+              target: "EXECUTE_CODE",
+            },
+            { condition: "on_success", target: "WRITE_CODE" },
+            { condition: "on_failure", target: "WRITE_FAILED" },
+          ],
+        },
+        EXECUTE_CODE: {
+          kind: "ContainerRun",
+          max_state_visits: 3,
+          container_run_name: "execute-user-code",
+          container_run_image: "python:3.12-slim",
+          container_run_command: ["python3", "-s", "/workspace/solution.py"],
+          container_run_env: { INTENT_INPUTS: '{"a":1,"b":1}' },
+          output_handler: {
+            type: "agent",
+            agent_id: "aegis-output-formatter-agent",
+            required: true,
+          } as any,
+          transitions: [
+            { condition: "exit_code_non_zero", target: "EXECUTION_FAILED" },
+          ],
+        },
+        WRITE_FAILED: {
+          kind: "Action",
+          action: "update_blackboard",
+          args: { failed_at: "WRITE_CODE" },
+          outcome: "failed",
+          transitions: [],
+        },
+        EXECUTION_FAILED: {
+          kind: "Action",
+          action: "update_blackboard",
+          args: { failed_at: "EXECUTE_CODE" },
+          outcome: "failed",
+          transitions: [],
+        },
+      },
+      "WRITE_CODE",
+    ),
+    max_total_transitions: 20,
+    spec_storage: { workspace: { storage_class: "ephemeral" } },
+  });
+
+  /** The validator's verdicts, in order; the last repeats. */
+  let verdicts: boolean[] = [];
+  /** Whether WRITE_CODE's agent fails. */
+  let writeFails = false;
+  /** The agents run, in order. */
+  let ran: string[] = [];
+
+  beforeEach(() => {
+    for (const fn of Object.values(activityMocks)) fn.mockReset();
+    for (const fn of Object.values(terminalActivityMocks)) fn.mockReset();
+    executeAgentRpcMock.mockReset();
+    verdicts = [true];
+    writeFails = false;
+    ran = [];
+    activityMocks.publishEventActivity.mockResolvedValue(undefined);
+    activityMocks.createEphemeralWorkspaceActivity.mockResolvedValue({
+      volume_id: "vol-1",
+      remote_path: "/remote/vol-1",
+    });
+    activityMocks.destroyWorkspaceVolumeActivity.mockResolvedValue(undefined);
+    activityMocks.executeOutputHandlerActivity.mockResolvedValue("2");
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(pipeline());
+    activityMocks.executeAgentActivity.mockImplementation(
+      async (req: { agentId: string }) => {
+        ran.push(req.agentId);
+        if (req.agentId === "aegis-code-validator-agent") {
+          const valid =
+            verdicts.length > 1 ? verdicts.shift()! : verdicts[0];
+          return {
+            status: "completed",
+            output: { valid, summary: valid ? "ok" : "inputs are literals" },
+            iterations: 1,
+          };
+        }
+        if (writeFails) {
+          return { status: "failed", error: "fs.write refused", iterations: 1 };
+        }
+        return { status: "completed", output: "written", iterations: 1 };
+      },
+    );
+    activityMocks.executeContainerRunActivity.mockResolvedValue({
+      exit_code: 0,
+      stdout: "2\n",
+      stderr: "",
+      duration_ms: 5,
+      attempts: 1,
+    });
+  });
+
+  const run = () =>
+    aegis_workflow({
+      workflow_id: "builtin-intent-to-execution",
+      input: { inputs: { a: 1, b: 1 } },
+      intent: "add a and b",
+    });
+
+  it("completes a run whose code is written, validated and executed, with the formatted result", async () => {
+    const result = await run();
+
+    expect(result.status).toBe("completed");
+    expect(result.final_state).toBe("EXECUTE_CODE");
+    expect(ran).toEqual([
+      "aegis-python-executor-agent",
+      "aegis-code-validator-agent",
+    ]);
+    expect(result.blackboard?.EXECUTE_CODE?.output?.stdout).toBe("2");
+    expect(
+      activityMocks.destroyWorkspaceVolumeActivity,
+    ).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns to WRITE_CODE when the validator refuses the code, then completes", async () => {
+    verdicts = [false, true];
+
+    const result = await run();
+
+    expect(result.status).toBe("completed");
+    expect(ran).toEqual([
+      "aegis-python-executor-agent",
+      "aegis-code-validator-agent",
+      "aegis-python-executor-agent",
+      "aegis-code-validator-agent",
+    ]);
+    expect(activityMocks.executeContainerRunActivity).toHaveBeenCalledTimes(1);
+  });
+
+  it("ends the run failed when the validator never accepts and WRITE_CODE reaches its visit limit", async () => {
+    verdicts = [false];
+
+    const result = await run();
+
+    expect(result.status).toBe("failed");
+    expect(result.output?.error).toContain(
+      'State "WRITE_CODE" exceeded max_state_visits limit of 3',
+    );
+    expect(activityMocks.executeContainerRunActivity).not.toHaveBeenCalled();
+    expect(activityMocks.publishEventActivity).not.toHaveBeenCalledWith(
+      expect.objectContaining({ event_type: "WorkflowExecutionCompleted" }),
+    );
+    expect(
+      activityMocks.destroyWorkspaceVolumeActivity,
+    ).toHaveBeenCalledTimes(1);
+  });
+
+  it("ends the run failed in WRITE_FAILED when the code cannot be written", async () => {
+    writeFails = true;
+
+    const result = await run();
+
+    expect(result.status).toBe("failed");
+    expect(result.final_state).toBe("WRITE_FAILED");
+    expect(result.error).toContain("which says outcome: failed");
+    expect(activityMocks.executeContainerRunActivity).not.toHaveBeenCalled();
+    expect(activityMocks.publishEventActivity).toHaveBeenCalledWith(
+      expect.objectContaining({ event_type: "WorkflowExecutionFailed" }),
+    );
+    expect(activityMocks.publishEventActivity).not.toHaveBeenCalledWith(
+      expect.objectContaining({ event_type: "WorkflowExecutionCompleted" }),
+    );
+  });
+
+  it("ends the run failed in EXECUTION_FAILED when the code exits non-zero, without writing it again", async () => {
+    activityMocks.executeContainerRunActivity.mockResolvedValue({
+      exit_code: 1,
+      stdout: "",
+      stderr: "KeyError: 'a'",
+      duration_ms: 5,
+      attempts: 1,
+    });
+
+    const result = await run();
+
+    expect(result.status).toBe("failed");
+    expect(result.final_state).toBe("EXECUTION_FAILED");
+    expect(result.error).toContain("which says outcome: failed");
+    expect(ran).toEqual([
+      "aegis-python-executor-agent",
+      "aegis-code-validator-agent",
+    ]);
+    expect(activityMocks.publishEventActivity).not.toHaveBeenCalledWith(
+      expect.objectContaining({ event_type: "WorkflowExecutionCompleted" }),
+    );
+  });
+});
