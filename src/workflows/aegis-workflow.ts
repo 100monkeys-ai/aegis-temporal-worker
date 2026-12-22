@@ -9,6 +9,7 @@ import {
   sleep,
   CancellationScope,
 } from "@temporalio/workflow";
+import type { ActivityProxyOptions } from "@temporalio/workflow";
 import Handlebars from "handlebars";
 import type {
   WorkflowResult,
@@ -194,7 +195,7 @@ function containerRunActivities(boundSeconds: number, taskQueue?: string) {
  * The activity that removes a state's services: short, retried, and run even
  * when the state is cancelled, so a cancelled run leaves no database running.
  */
-const STOP_STATE_SERVICES_OPTIONS = {
+const STOP_STATE_SERVICES_OPTIONS: ActivityProxyOptions<typeof activities> = {
   startToCloseTimeout: "2 minutes",
   retry: { maximumAttempts: 5 },
 };
@@ -260,7 +261,7 @@ async function withStateServices<T>(
         services,
       });
     } catch (error) {
-      throw new Error(innermostMessage(error));
+      throw new Error(innermostMessage(error), { cause: error });
     }
     return await step();
   } finally {
