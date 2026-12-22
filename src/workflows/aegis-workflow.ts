@@ -2424,6 +2424,10 @@ async function executeState(
           renderTemplate(text, blackboard),
         ),
         artifacts: step.artifacts,
+        // The step's declared user and read-only root (AEGIS ADR-087 D5,
+        // aegis-architecture ITEM-7), as the ContainerRun path sends them.
+        run_as_user: step.run_as_user,
+        read_only_root_filesystem: step.read_only_root_filesystem,
       }));
 
       // One event per step (AEGIS ADR-170): each step started, then each

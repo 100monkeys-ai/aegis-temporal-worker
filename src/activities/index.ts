@@ -1418,6 +1418,10 @@ export async function executeParallelContainerRunActivity(params: {
         network: step.network,
         cache: step.cache,
         artifacts: step.artifacts,
+        // The step's declared user and read-only root (AEGIS ADR-087 D5,
+        // aegis-architecture ITEM-7), as the ContainerRun path sends them.
+        run_as_user: step.run_as_user,
+        read_only_root_filesystem: step.read_only_root_filesystem ?? false,
       };
       const response = await aegisRuntimeClient.executeContainerRun(request);
       return { name: step.name, ...response };

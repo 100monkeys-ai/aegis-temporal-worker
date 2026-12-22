@@ -1134,6 +1134,52 @@ describe("aegis_workflow container orchestration behavior", () => {
     expect(call.read_only_root_filesystem).toBe(false);
   });
 
+  it("sends each ParallelContainerRun step's run_as_user and read-only root (AEGIS ADR-087 D5, ITEM-7)", async () => {
+    // Regression: the single ContainerRun path sends both, and the parallel
+    // path dropped them when it rendered its steps.
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          CHECKS: {
+            kind: "ParallelContainerRun",
+            parallel_container_steps: [
+              {
+                name: "sealed",
+                image: "python:3.11-slim",
+                command: ["python3", "/workspace/solution.py"],
+                run_as_user: "65534:65534",
+                read_only_root_filesystem: true,
+              },
+              { name: "plain", image: "alpine", command: ["true"] },
+            ],
+            parallel_container_completion: "all_succeed",
+            transitions: [],
+          },
+        },
+        "CHECKS",
+      ),
+    );
+    activityMocks.executeParallelContainerRunActivity.mockResolvedValue({
+      overall_success: true,
+      completion: "all_succeed",
+      succeeded: 2,
+      failed: 0,
+      results: [
+        { name: "sealed", exit_code: 0, stdout: "", stderr: "", duration_ms: 1 },
+        { name: "plain", exit_code: 0, stdout: "", stderr: "", duration_ms: 1 },
+      ],
+    });
+
+    await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    const steps =
+      activityMocks.executeParallelContainerRunActivity.mock.calls[0][0].steps;
+    expect(steps[0].run_as_user).toBe("65534:65534");
+    expect(steps[0].read_only_root_filesystem).toBe(true);
+    expect(steps[1].run_as_user).toBeUndefined();
+    expect(steps[1].read_only_root_filesystem).toBeUndefined();
+  });
+
   it("merges startup blackboard overrides at top level and preserves workflow metadata", async () => {
     activityMocks.fetchWorkflowDefinition.mockResolvedValue(
       baseDefinition(

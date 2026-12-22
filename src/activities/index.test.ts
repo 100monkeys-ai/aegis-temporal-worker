@@ -253,6 +253,37 @@ describe("Temporal activities", () => {
     expect(requests[1].network).toBeUndefined();
   });
 
+  it("sends each parallel step's run_as_user and read-only root (AEGIS ADR-087 D5, ITEM-7)", async () => {
+    // Regression: executeParallelContainerRunActivity built each step's
+    // request without run_as_user or read_only_root_filesystem, so a step
+    // declaring them ran as the image's user on a writable root.
+    executeContainerRunMock.mockResolvedValue(ok(0));
+
+    await executeParallelContainerRunActivity({
+      execution_id: "wf-exec-8",
+      state_name: "CHECKS",
+      completion: "all_succeed",
+      steps: [
+        {
+          name: "sealed",
+          image: "python:3.11-slim",
+          command: ["python3", "/workspace/solution.py"],
+          run_as_user: "65534:65534",
+          read_only_root_filesystem: true,
+        },
+        { name: "plain", image: "alpine", command: ["true"] },
+      ],
+    });
+
+    const requests = executeContainerRunMock.mock.calls.map((c) => c[0]);
+    expect(requests[0]).toMatchObject({
+      run_as_user: "65534:65534",
+      read_only_root_filesystem: true,
+    });
+    expect(requests[1].run_as_user).toBeUndefined();
+    expect(requests[1].read_only_root_filesystem).toBe(false);
+  });
+
   it("returns failure result (no throw) for all_succeed when any step fails", async () => {
     executeContainerRunMock
       .mockResolvedValueOnce(ok(0, "unit"))

@@ -104,6 +104,10 @@ export interface ContainerRunConfig {
   cache?: StepCache;
   /** The step's run artifacts (AEGIS ADR-050 E8). */
   artifacts?: StepArtifacts;
+  /** The user the step runs as, "uid:gid" (AEGIS ADR-087 D5); absent: the image's. */
+  run_as_user?: string;
+  /** Whether the step's root filesystem is read-only, /tmp a tmpfs (AEGIS ADR-087 D5). */
+  read_only_root_filesystem?: boolean;
 }
 
 /**
