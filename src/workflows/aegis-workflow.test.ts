@@ -1017,6 +1017,71 @@ describe("aegis_workflow container orchestration behavior", () => {
     expect(call.command).toEqual(["node", "/workspace/solution.js"]);
   });
 
+  it("sends the state's run_as_user and read-only root with the step (AEGIS ADR-087 D5, ITEM-7)", async () => {
+    // Regression: the EXECUTE_CODE state declares run_as_user "65534:65534"
+    // and read_only_root_filesystem true, and the worker dropped both, so
+    // generated code ran as the image's user (root) on a writable root.
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          EXECUTE_CODE: {
+            kind: "ContainerRun",
+            container_run_name: "execute-user-code",
+            container_run_image: "python:3.12-slim",
+            container_run_command: ["python3", "/workspace/solution.py"],
+            container_run_run_as_user: "65534:65534",
+            container_run_read_only_root_filesystem: true,
+            transitions: [],
+          },
+        },
+        "EXECUTE_CODE",
+      ),
+    );
+    activityMocks.executeContainerRunActivity.mockResolvedValue({
+      exit_code: 0,
+      stdout: "42",
+      stderr: "",
+      duration_ms: 80,
+      attempts: 1,
+    });
+
+    await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    const call = activityMocks.executeContainerRunActivity.mock.calls[0][0];
+    expect(call.run_as_user).toBe("65534:65534");
+    expect(call.read_only_root_filesystem).toBe(true);
+  });
+
+  it("sends a writable root and no user for a step that declares neither (AEGIS ADR-087 D5)", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          BUILD: {
+            kind: "ContainerRun",
+            container_run_name: "build",
+            container_run_image: "rust:1-slim",
+            container_run_command: ["cargo", "build"],
+            transitions: [],
+          },
+        },
+        "BUILD",
+      ),
+    );
+    activityMocks.executeContainerRunActivity.mockResolvedValue({
+      exit_code: 0,
+      stdout: "",
+      stderr: "",
+      duration_ms: 10,
+      attempts: 1,
+    });
+
+    await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    const call = activityMocks.executeContainerRunActivity.mock.calls[0][0];
+    expect(call.run_as_user).toBeUndefined();
+    expect(call.read_only_root_filesystem).toBe(false);
+  });
+
   it("merges startup blackboard overrides at top level and preserves workflow metadata", async () => {
     activityMocks.fetchWorkflowDefinition.mockResolvedValue(
       baseDefinition(

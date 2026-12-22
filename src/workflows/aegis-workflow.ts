@@ -2284,6 +2284,11 @@ async function executeState(
           renderTemplate(text, blackboard),
         ),
         artifacts: state.artifacts,
+        // The state's declared user and read-only root (AEGIS ADR-087 D5,
+        // aegis-architecture ITEM-7): EXECUTE_CODE runs as 65534:65534.
+        run_as_user: state.container_run_run_as_user,
+        read_only_root_filesystem:
+          state.container_run_read_only_root_filesystem ?? false,
       });
 
       if (crResult.exit_code === 0) {

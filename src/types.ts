@@ -165,6 +165,10 @@ export interface ExecuteContainerRunRequest {
   cache?: StepCache;
   /** The step's run artifacts (AEGIS ADR-050 E8). */
   artifacts?: StepArtifacts;
+  /** The user the step runs as, "uid:gid" (AEGIS ADR-087 D5); absent: the image's. */
+  run_as_user?: string;
+  /** Whether the step's root filesystem is read-only, /tmp a tmpfs (AEGIS ADR-087 D5). */
+  read_only_root_filesystem?: boolean;
 }
 
 /**
@@ -362,6 +366,10 @@ export interface WorkflowState {
   container_run_shell?: boolean;
   /** The state's network policy as it runs, in wire form (AEGIS ADR-169). */
   container_run_network?: NetworkPolicy;
+  /** The user the state's step runs as, "uid:gid" (AEGIS ADR-087 D5). */
+  container_run_run_as_user?: string;
+  /** Whether the state's step runs on a read-only root (AEGIS ADR-087 D5). */
+  container_run_read_only_root_filesystem?: boolean;
 
   // ParallelContainerRun-specific fields (ADR-050)
   parallel_container_steps?: ContainerRunConfig[];
