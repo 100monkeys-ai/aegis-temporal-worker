@@ -75,6 +75,15 @@ const { scopeCancels } = vi.hoisted(() => ({
   scopeCancels: [] as boolean[],
 }));
 
+/**
+ * Temporal's cancellation as the tests model it (ITEM-104): once a test
+ * marks the run's scope cancelled, an activity it schedules outside
+ * `CancellationScope.nonCancellable` is refused, as Temporal refuses it.
+ */
+const { cancellationModel } = vi.hoisted(() => ({
+  cancellationModel: { rootCancelled: false, nonCancellableDepth: 0 },
+}));
+
 /** The concurrency group mutex as the run reaches it (ADR-050 E4). */
 const { groupMocks } = vi.hoisted(() => ({
   groupMocks: {
@@ -123,8 +132,13 @@ vi.mock("@temporalio/workflow", () => ({
     cancel(): void {
       scopeCancels.push(true);
     }
-    static nonCancellable<T>(fn: () => Promise<T>): Promise<T> {
-      return fn();
+    static async nonCancellable<T>(fn: () => Promise<T>): Promise<T> {
+      cancellationModel.nonCancellableDepth++;
+      try {
+        return await fn();
+      } finally {
+        cancellationModel.nonCancellableDepth--;
+      }
     }
   },
   log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
@@ -7165,5 +7179,138 @@ describe("aegis_workflow concurrency groups (AEGIS ADR-050, Update of 2026-12-19
     expect(order[0]).toBe("ask MIGRATE");
     expect(order[2]).toBe("release MIGRATE");
     expect(order).toHaveLength(4);
+  });
+});
+
+// AEGIS ADR-087 D4 (aegis-architecture ITEM-104): a run's ephemeral
+// workspace is destroyed on any terminal state and on cancellation. The
+// destruction ran inside the run's own scope, so a cancelled run's request
+// was refused and the volume waited out its one-hour TTL; a run that ended
+// before its steps (superseded while waiting for its group) never asked.
+describe("the ephemeral workspace of a cancelled run is destroyed (ADR-087 D4)", () => {
+  const noticeHandler = () =>
+    vi
+      .mocked(setHandler)
+      .mock.calls.find(
+        ([signal]) => (signal as { signal?: string })?.signal === "concurrency",
+      )?.[1] as (notice: Record<string, unknown>) => void;
+
+  const cancelled = () =>
+    Object.assign(new Error("Workflow cancelled"), {
+      name: "CancelledFailure",
+    });
+
+  /** The volumes the orchestrator destroyed. */
+  let destroyed: string[] = [];
+
+  beforeEach(() => {
+    for (const fn of Object.values(activityMocks)) fn.mockReset();
+    groupMocks.startChild.mockReset();
+    groupMocks.externalSignal.mockReset();
+    vi.mocked(setHandler).mockClear();
+    cancellationModel.rootCancelled = false;
+    cancellationModel.nonCancellableDepth = 0;
+    destroyed = [];
+    activityMocks.publishEventActivity.mockResolvedValue(undefined);
+    activityMocks.createEphemeralWorkspaceActivity.mockResolvedValue({
+      volume_id: "vol-1",
+      remote_path: "/remote/vol-1",
+    });
+    activityMocks.destroyWorkspaceVolumeActivity.mockImplementation(
+      async (req: { volume_id: string }) => {
+        if (
+          cancellationModel.rootCancelled &&
+          cancellationModel.nonCancellableDepth === 0
+        ) {
+          throw cancelled();
+        }
+        destroyed.push(req.volume_id);
+      },
+    );
+  });
+
+  afterEach(() => {
+    cancellationModel.rootCancelled = false;
+  });
+
+  it("destroys the workspace of a run cancelled during a step, outside the cancelled scope", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue({
+      ...baseDefinition({
+        BUILD: {
+          kind: "ContainerRun",
+          container_run_name: "build",
+          container_run_image: "node:22",
+          container_run_command: ["true"],
+          transitions: [],
+        },
+      }),
+      spec_storage: { workspace: { storage_class: "ephemeral" } },
+    });
+    activityMocks.executeContainerRunActivity.mockImplementation(async () => {
+      cancellationModel.rootCancelled = true;
+      throw cancelled();
+    });
+
+    await aegis_workflow({ workflow_id: "wf-1", input: {} }).catch(
+      () => undefined,
+    );
+
+    expect(destroyed).toEqual(["vol-1"]);
+  });
+
+  it("destroys the workspace of a run superseded while it waits for its group", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue({
+      ...baseDefinition({
+        BUILD: {
+          kind: "ContainerRun",
+          container_run_name: "build",
+          container_run_image: "node:22",
+          container_run_command: ["true"],
+          transitions: [],
+        },
+      }),
+      concurrency: { group: "deploy-staging" },
+      spec_storage: { workspace: { storage_class: "ephemeral" } },
+    });
+    groupMocks.startChild.mockImplementation(async () => {
+      noticeHandler()({
+        group: "deploy-staging",
+        kind: "superseded",
+        by: "exec-3",
+      });
+    });
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("cancelled");
+    expect(destroyed).toEqual(["vol-1"]);
+    expect(activityMocks.executeContainerRunActivity).not.toHaveBeenCalled();
+  });
+
+  it("destroys the workspace once on a run that completes", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue({
+      ...baseDefinition({
+        BUILD: {
+          kind: "ContainerRun",
+          container_run_name: "build",
+          container_run_image: "node:22",
+          container_run_command: ["true"],
+          transitions: [],
+        },
+      }),
+      spec_storage: { workspace: { storage_class: "ephemeral" } },
+    });
+    activityMocks.executeContainerRunActivity.mockResolvedValue({
+      exit_code: 0,
+      stdout: "",
+      stderr: "",
+      duration_ms: 1,
+      attempts: 1,
+    });
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("completed");
+    expect(destroyed).toEqual(["vol-1"]);
   });
 });

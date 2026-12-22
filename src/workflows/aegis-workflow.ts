@@ -1217,6 +1217,30 @@ async function runAegisWorkflow(
     };
   }
 
+  // ADR-087 D4 (aegis-architecture ITEM-104): the run's ephemeral workspace
+  // is destroyed on every terminal state, a cancellation included, once. The
+  // request runs outside the run's scope, so a cancelled run still makes it;
+  // a failure to destroy is logged and left to the volume's TTL.
+  const destroyWorkspace = async (): Promise<void> => {
+    if (workspaceVolumeId === undefined) return;
+    const volume_id = workspaceVolumeId;
+    workspaceVolumeId = undefined;
+    await CancellationScope.nonCancellable(async () => {
+      try {
+        await workspaceActivities.destroyWorkspaceVolumeActivity({
+          volume_id,
+          execution_id: executionId,
+          tenant_id: resolvedTenantId,
+        });
+      } catch (err) {
+        workflow.log.warn(
+          "Failed to destroy workspace volume; TTL will clean up",
+          { error: String(err), volume_id },
+        );
+      }
+    });
+  };
+
   // 2. Initialize Blackboard (ADR-092: intent + input namespace)
   // ADR-113: surface dispatch-time attachments at three layers:
   //   1. Top-level `{{attachments}}` for Handlebars iteration.
@@ -1285,13 +1309,17 @@ async function runAegisWorkflow(
       held = await holdGroup(definition.concurrency);
     } catch (err) {
       const error = err instanceof Error ? err.message : String(err);
+      await destroyWorkspace();
       await emit("WorkflowExecutionFailed", {
         error,
         final_blackboard: blackboard,
       });
       return { status: "failed", error, blackboard };
     }
-    if (!held) return endCancelled();
+    if (!held) {
+      await destroyWorkspace();
+      return endCancelled();
+    }
   }
 
   // 3. Execution Loop
@@ -1602,22 +1630,10 @@ async function runAegisWorkflow(
     });
   } catch (err) {
     if (groups.supersededBy === undefined) throw err;
-  }
-
-  // ADR-087: destroy ephemeral workspace volume once the run has ended
-  if (workspaceVolumeId) {
-    try {
-      await workspaceActivities.destroyWorkspaceVolumeActivity({
-        volume_id: workspaceVolumeId,
-        execution_id: executionId,
-        tenant_id: resolvedTenantId,
-      });
-    } catch (err) {
-      workflow.log.warn(
-        "Failed to destroy workspace volume; TTL will clean up",
-        { error: String(err), volume_id: workspaceVolumeId },
-      );
-    }
+  } finally {
+    // The run has ended, however it ended: a cancellation that the scope
+    // rethrows passes through here too (ADR-087 D4, ITEM-104).
+    await destroyWorkspace();
   }
 
   // A run superseded in its concurrency group ends cancelled, with the reason.
