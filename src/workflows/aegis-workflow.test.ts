@@ -7543,7 +7543,10 @@ describe("the intent-to-execution pipeline (ADR-087 D2)", () => {
     const result = await run();
 
     expect(result.status).toBe("completed");
-    expect(result.final_state).toBe("EXECUTE_CODE");
+    // ADR-087 D2 names no terminal success state: no transition of
+    // EXECUTE_CODE takes an exit 0, so the run ends after it with no next
+    // state (aegis-architecture ITEM-179).
+    expect(result.final_state).toBeUndefined();
     expect(ran).toEqual([
       "aegis-python-executor-agent",
       "aegis-code-validator-agent",
