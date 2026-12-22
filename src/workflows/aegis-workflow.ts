@@ -517,6 +517,10 @@ Handlebars.registerHelper("keys", (obj: any) => {
  * reserved as well, because the state's result is stored under it.
  */
 const RESERVED_BLACKBOARD_KEYS: ReadonlySet<string> = new Set([
+  // AEGIS ITEM-176: the run's workspace is the run's to place, never a
+  // state's to write.
+  "workspace_volume_id",
+  "workspace_volume_id_remote_path",
   "input",
   "intent",
   "tenant_id",
@@ -702,6 +706,16 @@ const ACTIONS = [
 ] as const;
 
 /**
+ * Whether a blackboard key names a volume or a storage path a state mounts
+ * (AEGIS ITEM-176): every `<name>_volume_id` a ContainerRun volume entry
+ * resolves through, with its `_remote_path`. The orchestrator refuses the same
+ * keys in a caller's blackboard overrides.
+ */
+function drivesAMount(key: string): boolean {
+  return key.endsWith("_volume_id") || key.endsWith("_remote_path");
+}
+
+/**
  * Writes an `update_blackboard` state's rendered values onto the blackboard's
  * top level, so a later state reads each as `{{blackboard.<key>}}`. A reserved
  * key or a state's name fails the state before any key is written.
@@ -713,7 +727,11 @@ function writeBlackboard(
 ): { status: "success"; exit_code: 0; updated: string[] } {
   const keys = Object.keys(values);
   for (const key of keys) {
-    if (RESERVED_BLACKBOARD_KEYS.has(key) || stateNames.includes(key)) {
+    if (
+      RESERVED_BLACKBOARD_KEYS.has(key) ||
+      drivesAMount(key) ||
+      stateNames.includes(key)
+    ) {
       throw new Error(
         `update_blackboard cannot write the reserved key '${key}'.`,
       );
@@ -1828,12 +1846,6 @@ async function executeState(
               ? blackboard.workspace_volume_id
               : undefined;
 
-          const workspaceRemotePath =
-            typeof blackboard.workspace_volume_id_remote_path === "string" &&
-            blackboard.workspace_volume_id_remote_path.length > 0
-              ? blackboard.workspace_volume_id_remote_path
-              : undefined;
-
           const result = await agentRunActivity(
             runLimitSeconds,
             isTerminalValidationAgent,
@@ -1849,7 +1861,6 @@ async function executeState(
             workspaceVolumeMountPath: workspaceVolumeId
               ? "/workspace"
               : undefined,
-            workspaceRemotePath,
             temperature: state.temperature,
             // ADR-113: forward dispatch-time attachments to the runtime so
             // ExecuteAgentRequest.attachments lands on the gRPC call.

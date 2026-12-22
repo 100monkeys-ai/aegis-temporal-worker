@@ -501,7 +501,6 @@ export async function executeAgentActivity(params: {
   securityContextName?: string;
   workspaceVolumeId?: string;
   workspaceVolumeMountPath?: string;
-  workspaceRemotePath?: string;
   temperature?: number;
   /** ADR-113: structured attachment refs carried on the dispatch. Forwarded
    * to the runtime as ExecuteAgentRequest.attachments so the agent can read
@@ -553,9 +552,6 @@ export async function executeAgentActivity(params: {
     request.workspace_volume_id = params.workspaceVolumeId;
     request.workspace_volume_mount_path =
       params.workspaceVolumeMountPath ?? "/workspace";
-  }
-  if (params.workspaceRemotePath) {
-    request.workspace_remote_path = params.workspaceRemotePath;
   }
   if (params.temperature !== undefined) {
     request.temperature = params.temperature;

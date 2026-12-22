@@ -5004,6 +5004,9 @@ describe("an Action state runs the workflow's own operation", () => {
     "blackboard",
     "human",
     "repository",
+    "workspace_volume_id",
+    "workspace_volume_id_remote_path",
+    "data_volume_id",
     "SEED",
     "RECONCILE",
   ])(
@@ -5031,6 +5034,27 @@ describe("an Action state runs the workflow's own operation", () => {
       expect(result.blackboard?.SEED).toBeUndefined();
     },
   );
+
+  // AEGIS ITEM-176: the orchestrator takes a workspace's storage path from
+  // its volume record, so an Agent state never sends one, whatever the run's
+  // blackboard holds.
+  it("never sends a workspace storage path with an Agent state", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(seedDefinition());
+
+    await aegis_workflow({
+      workflow_id: "wf-1",
+      input: { mailbox: "jeshua@100monkeys.ai" },
+      blackboard: {
+        workspace_volume_id: "6f0c1a52-5b1e-4f4e-9a57-2b5d1c0e7a11",
+        workspace_volume_id_remote_path: "/aegis/volumes",
+      },
+    });
+
+    expect(activityMocks.executeAgentActivity).toHaveBeenCalled();
+    for (const [params] of activityMocks.executeAgentActivity.mock.calls) {
+      expect(params.workspaceRemotePath).toBeUndefined();
+    }
+  });
 
   // AEGIS ITEM-46 (ADR-015 clause 3, ADR-019 clause 1): registration refuses a
   // state named after a blackboard key, so a state's output never replaces
