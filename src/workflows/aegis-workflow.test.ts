@@ -7411,6 +7411,148 @@ describe("the ephemeral workspace of a cancelled run is destroyed (ADR-087 D4)",
   });
 });
 
+// AEGIS ADR-050 (`spec.storage.shared_volumes`): each ephemeral shared
+// volume a workflow declares is created for its run before any state runs,
+// every step naming it mounts that one volume, so a later step reads what an
+// earlier one wrote, and each is destroyed once when the run ends. The
+// worker never created them, so a step naming one mounted nothing.
+describe("a run's shared volumes are created, mounted by name and destroyed (ADR-050)", () => {
+  /** The volumes the orchestrator destroyed. */
+  let destroyed: string[] = [];
+
+  beforeEach(() => {
+    for (const fn of Object.values(activityMocks)) fn.mockReset();
+    vi.mocked(setHandler).mockClear();
+    cancellationModel.rootCancelled = false;
+    cancellationModel.nonCancellableDepth = 0;
+    destroyed = [];
+    activityMocks.publishEventActivity.mockResolvedValue(undefined);
+    let created = 0;
+    activityMocks.createEphemeralWorkspaceActivity.mockImplementation(
+      async () => {
+        created += 1;
+        return {
+          volume_id: `vol-${created}`,
+          remote_path: `/remote/vol-${created}`,
+        };
+      },
+    );
+    activityMocks.destroyWorkspaceVolumeActivity.mockImplementation(
+      async (req: { volume_id: string }) => {
+        destroyed.push(req.volume_id);
+      },
+    );
+  });
+
+  /** A step writing the test tools to `deps`, then one reading them. */
+  const twoSteps = (): TemporalWorkflowDefinition => ({
+    ...baseDefinition(
+      {
+        TOOLS: {
+          kind: "ContainerRun",
+          container_run_name: "tools",
+          container_run_image: "python:3.12",
+          container_run_command: [
+            "pip",
+            "install",
+            "--target",
+            "/deps",
+            "pytest",
+          ],
+          container_run_volumes: [
+            { name: "deps", mount_path: "/deps", read_only: false },
+            { name: "run-out", mount_path: "/out", read_only: false },
+          ],
+          transitions: [{ condition: "on_success", target: "SMOKE" }],
+        },
+        SMOKE: {
+          kind: "ContainerRun",
+          container_run_name: "smoke",
+          container_run_image: "python:3.12",
+          container_run_command: ["python", "-m", "pytest"],
+          container_run_volumes: [
+            { name: "deps", mount_path: "/deps", read_only: true },
+            { name: "run-out", mount_path: "/out", read_only: false },
+          ],
+          transitions: [],
+        },
+      },
+      "TOOLS",
+    ),
+    spec_storage: {
+      shared_volumes: [
+        {
+          name: "run-out",
+          storage_class: "ephemeral",
+          size_limit_bytes: 2147483648,
+        },
+        { name: "deps", storage_class: "ephemeral" },
+      ],
+    },
+  });
+
+  const exited = (exit_code: number) => ({
+    exit_code,
+    stdout: "",
+    stderr: "",
+    duration_ms: 1,
+    attempts: 1,
+  });
+
+  it("creates each shared volume once before any step and mounts it by name in every step", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(twoSteps());
+    activityMocks.executeContainerRunActivity.mockResolvedValue(exited(0));
+
+    const result = await aegis_workflow({
+      workflow_id: "wf-1",
+      input: {},
+      // A caller's blackboard never names the run's volumes.
+      blackboard: { "run-out_volume_id": "vol-not-the-runs" },
+    });
+
+    expect(result.status).toBe("completed");
+    const created = activityMocks.createEphemeralWorkspaceActivity.mock;
+    expect(created.calls.map(([req]) => req)).toEqual([
+      expect.objectContaining({
+        tenant_id: "local",
+        ttl_hours: 24,
+        size_limit_mb: 2048,
+      }),
+      expect.objectContaining({
+        tenant_id: "local",
+        ttl_hours: 24,
+        size_limit_mb: 512,
+      }),
+    ]);
+    const ran = activityMocks.executeContainerRunActivity.mock;
+    expect(Math.max(...created.invocationCallOrder)).toBeLessThan(
+      Math.min(...ran.invocationCallOrder),
+    );
+    expect(ran.calls.map(([req]) => req.volumes)).toEqual([
+      [
+        { name: "vol-2", mount_path: "/deps", read_only: false },
+        { name: "vol-1", mount_path: "/out", read_only: false },
+      ],
+      [
+        { name: "vol-2", mount_path: "/deps", read_only: true },
+        { name: "vol-1", mount_path: "/out", read_only: false },
+      ],
+    ]);
+    expect(destroyed).toEqual(["vol-1", "vol-2"]);
+  });
+
+  it("destroys every shared volume once when a step fails", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(twoSteps());
+    activityMocks.executeContainerRunActivity.mockResolvedValue(exited(1));
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("failed");
+    expect(activityMocks.executeContainerRunActivity).toHaveBeenCalledTimes(1);
+    expect(destroyed).toEqual(["vol-1", "vol-2"]);
+  });
+});
+
 // AEGIS ADR-087 D2 (aegis-architecture ITEM-104): the intent-to-execution
 // pipeline as the orchestrator sends `builtin-intent-to-execution` to the
 // worker: WRITE_CODE, VALIDATE_CODE (a custom `valid` route to EXECUTE_CODE,

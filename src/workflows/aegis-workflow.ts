@@ -473,6 +473,21 @@ const workspaceActivities = proxyActivities<{
   },
 });
 
+/**
+ * How long a run's shared volume (AEGIS ADR-050) is kept should its run's
+ * end fail to destroy it: a day, so it outlives the longest run.
+ */
+const SHARED_VOLUME_TTL_HOURS = 24;
+
+/**
+ * A shared volume's size limit in MiB (AEGIS ADR-050): its declared
+ * `size_limit_bytes` rounded up, else the orchestrator's default of 512.
+ */
+function sharedVolumeSizeMb(sizeLimitBytes: number | undefined): number {
+  if (sizeLimitBytes === undefined) return 512;
+  return Math.ceil(sizeLimitBytes / (1024 * 1024));
+}
+
 // Register Handlebars helpers (idempotent if registered multiple times in sandbox)
 Handlebars.registerHelper("length", (value: any) => {
   if (Array.isArray(value)) return value.length;
@@ -1240,26 +1255,53 @@ async function runAegisWorkflow(
     };
   }
 
+  // AEGIS ADR-050: each ephemeral volume the workflow declares under
+  // spec.storage.shared_volumes is created for the run, owned by it, and
+  // named on the blackboard as `<name>_volume_id`, which every step's volume
+  // entry of that name mounts. It is set over the caller's blackboard, so a
+  // caller never names one. It is destroyed with the workspace.
+  const sharedVolumeIds: string[] = [];
+  for (const volume of definition.spec_storage?.shared_volumes ?? []) {
+    if (volume.storage_class !== "ephemeral") continue;
+    const result = await workspaceActivities.createEphemeralWorkspaceActivity({
+      execution_id: executionId,
+      ttl_hours: SHARED_VOLUME_TTL_HOURS,
+      tenant_id: resolvedTenantId,
+      size_limit_mb: sharedVolumeSizeMb(volume.size_limit_bytes),
+    });
+    sharedVolumeIds.push(result.volume_id);
+    blackboardOverrides = {
+      ...(blackboardOverrides ?? {}),
+      [`${volume.name}_volume_id`]: result.volume_id,
+    };
+  }
+
   // ADR-087 D4 (aegis-architecture ITEM-104): the run's ephemeral workspace
-  // is destroyed on every terminal state, a cancellation included, once. The
-  // request runs outside the run's scope, so a cancelled run still makes it;
-  // a failure to destroy is logged and left to the volume's TTL.
+  // and its shared volumes (ADR-050) are destroyed on every terminal state, a
+  // cancellation included, once. The requests run outside the run's scope, so
+  // a cancelled run still makes them; a failure to destroy is logged and left
+  // to the volume's TTL.
   const destroyWorkspace = async (): Promise<void> => {
-    if (workspaceVolumeId === undefined) return;
-    const volume_id = workspaceVolumeId;
+    const volumes = [
+      ...(workspaceVolumeId === undefined ? [] : [workspaceVolumeId]),
+      ...sharedVolumeIds.splice(0),
+    ];
     workspaceVolumeId = undefined;
+    if (volumes.length === 0) return;
     await CancellationScope.nonCancellable(async () => {
-      try {
-        await workspaceActivities.destroyWorkspaceVolumeActivity({
-          volume_id,
-          execution_id: executionId,
-          tenant_id: resolvedTenantId,
-        });
-      } catch (err) {
-        workflow.log.warn(
-          "Failed to destroy workspace volume; TTL will clean up",
-          { error: String(err), volume_id },
-        );
+      for (const volume_id of volumes) {
+        try {
+          await workspaceActivities.destroyWorkspaceVolumeActivity({
+            volume_id,
+            execution_id: executionId,
+            tenant_id: resolvedTenantId,
+          });
+        } catch (err) {
+          workflow.log.warn(
+            "Failed to destroy workspace volume; TTL will clean up",
+            { error: String(err), volume_id },
+          );
+        }
       }
     });
   };
