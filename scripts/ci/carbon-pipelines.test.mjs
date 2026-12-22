@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 100monkeys.ai
+//
+// The Carbon pipelines of this tree (zaru ITEM-1131; Carbon SCM spec
+// chapter 12; Carbon Forge ADR-0216, ADR-0217; Zaru ADR-0229): GitHub's CI
+// translated into `.carbon/pipelines/*.yaml`, job by job.
+//
+// It fails when:
+// - `.carbon/pipelines` holds any file but the two pipelines below;
+// - a pipeline's envelope is not exactly `name`, `on`, `concurrency` and
+//   `spec`, its name is not its file's, or its spec is not a Workflow;
+// - a pipeline's triggers are not GitHub's, translated: push to main is
+//   `lane.landed`, a pull request `lane.updated` (no filter: every lane
+//   runs), a version tag `cut.taken` (npm-publish.yml's verify job, which
+//   runs lint, build and test on the tag), and security.yml's weekly cron
+//   its `schedule`;
+// - a job of any `.github/workflows/*.yml` has neither its state in a
+//   pipeline nor a recorded reason (JOBS below), or JOBS names a job that
+//   no workflow has;
+// - a literal image is not pulled from ghcr.io/100monkeys-ai/, or a Node
+//   image is not the Dockerfile's (one Node line, .nvmrc).
+//
+// It reads YAML line by line, as src/node-version.test.ts does, so it needs
+// nothing installed: `node --test scripts/ci/*.test.mjs` runs it, and so
+// does the PIPELINES state of aegis-temporal-worker-ci.
+import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const read = (file) => readFileSync(join(root, file), "utf8");
+const lines = (file) => read(file).split(/\r?\n/);
+
+const CI = "aegis-temporal-worker-ci";
+const SECURITY = "aegis-temporal-worker-security";
+
+// Every GitHub job: [pipeline, ...states] when it is translated, or the
+// reason it is not. Release, publish and deploy stay on GitHub until the cutover
+// (Zaru ADR-0229 D1.3, D2).
+const JOBS = {
+  "ci.yml": {
+    "lint-and-build": [CI, "LINT_AND_BUILD"],
+    test: [CI, "TEST"],
+    image: [CI, "IMAGE"],
+  },
+  "security.yml": {
+    "npm-audit": [SECURITY, "NPM_AUDIT"],
+    codeql: "CodeQL is GitHub's own analyzer and has no Carbon step yet (zaru ITEM-719)",
+  },
+  "docker-publish.yml": {
+    "build-and-push": "publishes the image to ghcr.io: stays on GitHub until the cutover (ADR-0229 D2)",
+    deploy: "dispatches aegis-platform-deployment's deploy-pod.yml: stays on GitHub until the cutover (ADR-0229 D2)",
+  },
+  "npm-publish.yml": {
+    verify: [CI, "LINT_AND_BUILD", "TEST"],
+    publish: "publishes the npm package to GitHub Packages: stays on GitHub until the cutover (ADR-0229 D2)",
+    release: "creates the GitHub release: stays on GitHub until the cutover (ADR-0229 D2)",
+  },
+};
+
+const TRIGGERS = {
+  [CI]: ["lane.updated: {}", "lane.landed: {}", "cut.taken: {}"],
+  [SECURITY]: ["lane.updated: {}", "lane.landed: {}", "schedule: { cron: '0 6 * * 1' }"],
+};
+
+const pipeline = (name) => `.carbon/pipelines/${name}.yaml`;
+
+// The keys of a YAML mapping at one indent, from the line after `start`
+// (a regex, or null for the document) until a line indented less.
+function keys(text, indent, start) {
+  const out = [];
+  let inside = start === null;
+  for (const line of text) {
+    if (!inside) {
+      inside = start.test(line);
+      continue;
+    }
+    if (/^\s*(#.*)?$/.test(line)) continue;
+    const own = line.match(/^ */)[0].length;
+    if (own < indent) break;
+    const m = own === indent && line.slice(indent).match(/^([A-Za-z0-9_.-]+):(.*)$/);
+    if (m) out.push([m[1], m[2].trim()]);
+  }
+  return out;
+}
+
+const states = (name) => keys(lines(pipeline(name)), 6, /^    states:\s*$/).map(([k]) => k);
+
+test(".carbon/pipelines holds the two pipelines and nothing else", () => {
+  const files = readdirSync(join(root, ".carbon/pipelines")).sort();
+  assert.deepEqual(files, [`${CI}.yaml`, `${SECURITY}.yaml`]);
+});
+
+for (const name of [CI, SECURITY]) {
+  test(`${name}: the envelope is name, on, concurrency and spec, and spec is a Workflow`, () => {
+    const text = lines(pipeline(name));
+    const top = keys(text, 0, null);
+    assert.deepEqual(
+      top.map(([k]) => k),
+      ["name", "on", "concurrency", "spec"],
+    );
+    assert.equal(top[0][1], name);
+    assert.deepEqual(
+      keys(text, 2, /^spec:\s*$/).filter(([k]) => ["apiVersion", "kind"].includes(k)),
+      [
+        ["apiVersion", "100monkeys.ai/v1"],
+        ["kind", "Workflow"],
+      ],
+    );
+    assert.ok(states(name).includes("START"), "the initial state START is declared");
+  });
+
+  test(`${name}: the triggers are GitHub's, translated`, () => {
+    const on = keys(lines(pipeline(name)), 2, /^on:\s*$/).map(([k, v]) => `${k}: ${v}`);
+    assert.deepEqual(on, TRIGGERS[name]);
+  });
+}
+
+test("every GitHub job has its state in a pipeline or a recorded reason", () => {
+  const workflows = readdirSync(join(root, ".github/workflows"))
+    .filter((f) => /\.ya?ml$/.test(f))
+    .sort();
+  assert.deepEqual(workflows, Object.keys(JOBS).sort());
+  for (const file of workflows) {
+    const jobs = keys(lines(`.github/workflows/${file}`), 2, /^jobs:\s*$/).map(([k]) => k);
+    assert.deepEqual(jobs.sort(), Object.keys(JOBS[file]).sort(), `${file}: its jobs are JOBS[${file}]`);
+    for (const job of jobs) {
+      const to = JOBS[file][job];
+      if (typeof to === "string") {
+        assert.ok(to.length > 0, `${file} ${job}: a reason`);
+        continue;
+      }
+      const [name, ...wanted] = to;
+      for (const state of wanted) {
+        assert.ok(states(name).includes(state), `${file} ${job}: ${name} has the state ${state}`);
+      }
+    }
+  }
+});
+
+test("every image is pulled from ghcr.io/100monkeys-ai/, and every Node image is the Dockerfile's", () => {
+  const from = lines("Dockerfile")
+    .filter((l) => /^FROM\s/i.test(l))
+    .map((l) => l.split(/\s+/)[1]);
+  const node = new Set(from);
+  assert.equal(node.size, 1, "the Dockerfile's stages share one image");
+  const [dockerfileNode] = node;
+  for (const name of [CI, SECURITY]) {
+    for (const line of lines(pipeline(name))) {
+      const m = line.match(/^\s*(?:-\s+)?image:\s*['"]?([^'"\s#]+)/);
+      if (!m || m[1].includes("{{")) continue;
+      assert.match(m[1], /^ghcr\.io\/100monkeys-ai\//, `${name}: ${m[1]}`);
+      if (/\/node[:@]/.test(m[1])) assert.equal(m[1], dockerfileNode, `${name}: the Node image`);
+    }
+  }
+});

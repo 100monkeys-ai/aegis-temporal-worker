@@ -1,0 +1,211 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026 100monkeys.ai
+#
+# aegis-temporal-worker's ci pipeline (zaru ITEM-1131; Carbon SCM spec
+# chapter 12; Carbon Forge ADR-0216, ADR-0217): the checks of
+# .github/workflows/ci.yml translated onto AEGIS, as aegis-orchestrator's
+# were (zaru ITEM-726). Its parity with GitHub, job by job, is recorded on
+# ITEM-1131, and scripts/ci/carbon-pipelines.test.mjs fails when a GitHub job
+# has neither a state here nor a recorded reason.
+#
+# The name is the tree's: a pipeline name is unique in its workspace (Carbon
+# SCM R12.1), and aegis-orchestrator's `ci` is in this one.
+#
+# Until the cutover this pipeline only shadows GitHub (Zaru ADR-0229 D1.3):
+# its runs never gate and never publish, and are compared with GitHub's CI
+# run on the same commit, job by job (ADR-0229 D2). docker-publish.yml and
+# npm-publish.yml's publish and release stay on GitHub until then.
+#
+# The run's tree is materialized by the start into the volume `tree` (AEGIS
+# ADR-147 C4); each step mounts it read-only at /workspace and works on a
+# copy, so no step's writes reach another's. That is GitHub's
+# actions/checkout with `submodules: recursive`: the run's tree holds
+# vendor/aegis-proto, the Carbon submodule tree, at the commit the tree's
+# link pins (Carbon SCM R3.32, ITEM-1112). src/grpc/proto-contract.test.ts
+# and the image's build read it.
+#
+# Node is .nvmrc's (24), in the image the Dockerfile builds from, as
+# actions/setup-node with `node-version-file: .nvmrc` set it on GitHub. npm's
+# cache is kept per job, as setup-node's `cache: npm` kept it.
+#
+# Images: every image is pinned by digest through ghcr.io/100monkeys-ai/mirror
+# (scripts/ci/base-images.sh):
+#   node  docker/library/node 24-slim  sha256:c86ecead…  (the Dockerfile's, both stages)
+name: aegis-temporal-worker-ci
+
+# push to main is lane.landed and a pull request is lane.updated: the
+# definition is always the trunk's (ADR-0217 D2.3). Every lane runs: no
+# paths_ignore on lane.updated (the zaru-fleet coordinator, 2026-12-22, on
+# zaru ITEM-1089). merge_group is the ordered landing of lanes (ITEM-223):
+# lane.landed runs on what landed. A version tag is cut.taken: ci.yml does
+# not run on tags, but npm-publish.yml's verify job runs its lint, build and
+# test on the tag before it publishes, and LINT_AND_BUILD and TEST are those.
+on:
+  lane.updated: {}
+  lane.landed: {}
+  cut.taken: {}
+
+# A trunk run's group is its revision, which no other run shares, so
+# cancel_in_progress cancels only a lane's earlier run (ADR-0217 D3.10).
+concurrency:
+  group: 'aegis-temporal-worker-ci-{{#if input.carbon_pipeline.lane}}lane-{{input.carbon_pipeline.lane}}{{else}}rev-{{input.carbon_pipeline.revision_id}}{{/if}}'
+  cancel_in_progress: true
+
+spec:
+  apiVersion: 100monkeys.ai/v1
+  kind: Workflow
+  metadata:
+    name: aegis-temporal-worker-ci
+    version: '1.0.0'
+    description: The aegis-temporal-worker ci pipeline, translated from .github/workflows/ci.yml.
+    labels:
+      pipeline: aegis-temporal-worker-ci
+  spec:
+    initial_state: START
+    states:
+      # Every job needs START, as every GitHub job starts from the event: the
+      # initial state cannot declare needs (AEGIS ADR-015, Update of
+      # 2026-12-19), and a needs state starts once START has ended.
+      START:
+        kind: Action
+        action: update_blackboard
+        args:
+          pipeline: aegis-temporal-worker-ci
+          revision: '{{input.carbon_pipeline.revision_id}}'
+        transitions: []
+
+      # ---- lint-and-build: Lint & Build -----------------------------------
+      # GitHub's steps and their conditions: Lint after a successful install;
+      # Build after a successful install even when Lint failed; the image
+      # guard after anything, so one run reports every failure.
+      LINT_AND_BUILD:
+        kind: ContainerRun
+        name: Lint & Build
+        needs: [START]
+        image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/node:24-slim@sha256:c86ecead9e55a5210ac1727de38a4ca840bf03dcaf34dc9749addbf383b1920c
+        shell: true
+        command:
+          - |
+            set -u
+            cp -a /workspace/. /src/ && cd /src
+            status=0
+            if npm ci; then
+              npm run lint || status=1
+              npm run build || status=1
+            else
+              status=1
+            fi
+            scripts/ci/base-images.sh || status=1
+            exit "$status"
+        volumes:
+          - { name: tree, mount_path: /workspace, read_only: true }
+        resources: { cpu: 2000, memory: 4Gi, timeout: 30m }
+        cache:
+          key: npm-aegis-temporal-worker-lint-and-build
+          restore_keys: [npm-aegis-temporal-worker-]
+          paths: [/root/.npm]
+        network:
+          egress:
+            - preset: npm
+        transitions: []
+
+      # ---- test: Test -----------------------------------------------------
+      TEST:
+        kind: ContainerRun
+        name: Test
+        needs: [START]
+        image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/node:24-slim@sha256:c86ecead9e55a5210ac1727de38a4ca840bf03dcaf34dc9749addbf383b1920c
+        shell: true
+        command:
+          - |
+            set -eu
+            cp -a /workspace/. /src/ && cd /src
+            npm ci
+            npm test
+        volumes:
+          - { name: tree, mount_path: /workspace, read_only: true }
+        resources: { cpu: 2000, memory: 4Gi, timeout: 30m }
+        cache:
+          key: npm-aegis-temporal-worker-test
+          restore_keys: [npm-aegis-temporal-worker-]
+          paths: [/root/.npm]
+        network:
+          egress:
+            - preset: npm
+        transitions: []
+
+      # ---- image: Image ---------------------------------------------------
+      # "Build the image" is an image.build of the Dockerfile at the tree's
+      # root, as `docker build -t aegis-temporal-worker:ci .` was.
+      IMAGE:
+        kind: image.build
+        name: The worker's image (Dockerfile)
+        needs: [START]
+        source: { tree: '{{input.carbon_pipeline.tree}}', revision: '{{input.carbon_pipeline.revision_id}}' }
+        context: .
+        file: Dockerfile
+        platforms: [linux/amd64]
+        destination: aegis-temporal-worker/ci/image
+        network:
+          egress:
+            - preset: npm
+        transitions: []
+
+      # The two checks of .github/image-check/run.sh that run inside the
+      # image alone: it runs the Node in .nvmrc, and the Temporal SDK's
+      # native core bridge loads in it (the glibc and the prebuilt binary).
+      # Translated with loss, recorded on ITEM-1131: the rest of run.sh
+      # drives a container engine (`docker run` of the worker and the
+      # platform stand-in, `docker logs`) beside a Temporal dev server on the
+      # runner, and a step has no container engine (the gap ITEM-726 records
+      # for aegis-orchestrator), so the workflow-to-completion check has no
+      # translation yet. "Image size" read `docker image inspect`, and the
+      # base branch's comparison built a second image from a git worktree;
+      # neither has a counterpart.
+      IMAGE_NODE:
+        kind: ContainerRun
+        name: The image runs the Node in .nvmrc and loads the core bridge
+        needs: [IMAGE]
+        image: '{{{IMAGE.output.image}}}'
+        shell: true
+        command:
+          - |
+            set -eu
+            major="$(cat /workspace/.nvmrc)"
+            node="$(node -p process.versions.node)"
+            echo "The image runs Node ${node}; .nvmrc says ${major}."
+            test "${node%%.*}" = "${major}"
+            cd /app
+            node -e '
+              const bridge = require("@temporalio/core-bridge");
+              if (typeof bridge.native !== "object") throw new Error("no native bridge");
+              console.log("core bridge loaded:", require.resolve("@temporalio/core-bridge"));
+            '
+        volumes:
+          - { name: tree, mount_path: /workspace, read_only: true }
+        resources: { cpu: 1000, memory: 2Gi, timeout: 10m }
+        transitions: []
+
+      # ---- Carbon pipelines (no GitHub job) -------------------------------
+      # This tree's own check of its pipelines: the job map, envelopes,
+      # triggers and images (scripts/ci/carbon-pipelines.test.mjs), and the
+      # image guard over the pipeline files, which base-images.sh reads only
+      # when named.
+      PIPELINES:
+        kind: ContainerRun
+        name: Carbon pipelines
+        needs: [START]
+        image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/node:24-slim@sha256:c86ecead9e55a5210ac1727de38a4ca840bf03dcaf34dc9749addbf383b1920c
+        shell: true
+        command:
+          - |
+            set -u
+            cd /workspace
+            status=0
+            node --test scripts/ci/*.test.mjs || status=1
+            bash scripts/ci/base-images.sh .carbon/pipelines/*.yaml || status=1
+            exit "$status"
+        volumes:
+          - { name: tree, mount_path: /workspace, read_only: true }
+        resources: { cpu: 1000, memory: 1Gi, timeout: 10m }
+        transitions: []

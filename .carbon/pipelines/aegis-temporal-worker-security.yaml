@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026 100monkeys.ai
+#
+# aegis-temporal-worker's security pipeline (zaru ITEM-1131; Carbon SCM spec
+# chapter 12; Carbon Forge ADR-0216, ADR-0217): .github/workflows/security.yml
+# translated onto AEGIS. Its parity with GitHub, job by job, is recorded on
+# ITEM-1131 and checked by scripts/ci/carbon-pipelines.test.mjs.
+#
+# Until the cutover it only shadows GitHub (Zaru ADR-0229 D1.3).
+#
+# Translated: npm-audit. Not translated: codeql, GitHub's own analyzer
+# (github/codeql-action), which has no Carbon step yet (zaru ITEM-719).
+#
+# Images: every image is pinned by digest through ghcr.io/100monkeys-ai/mirror
+# (scripts/ci/base-images.sh):
+#   node  docker/library/node 24-slim  sha256:c86ecead…  (the Dockerfile's, both stages)
+name: aegis-temporal-worker-security
+
+# push to main is lane.landed, a pull request lane.updated (no filter: every
+# lane runs), and security.yml's weekly cron, Mondays 06:00 UTC, the
+# schedule. security.yml does not run on tags.
+on:
+  lane.updated: {}
+  lane.landed: {}
+  schedule: { cron: '0 6 * * 1' }
+
+concurrency:
+  group: 'aegis-temporal-worker-security-{{#if input.carbon_pipeline.lane}}lane-{{input.carbon_pipeline.lane}}{{else}}rev-{{input.carbon_pipeline.revision_id}}{{/if}}'
+  cancel_in_progress: true
+
+spec:
+  apiVersion: 100monkeys.ai/v1
+  kind: Workflow
+  metadata:
+    name: aegis-temporal-worker-security
+    version: '1.0.0'
+    description: The aegis-temporal-worker security pipeline, translated from .github/workflows/security.yml.
+    labels:
+      pipeline: aegis-temporal-worker-security
+  spec:
+    initial_state: START
+    states:
+      START:
+        kind: Action
+        action: update_blackboard
+        args:
+          pipeline: aegis-temporal-worker-security
+          revision: '{{input.carbon_pipeline.revision_id}}'
+        transitions: []
+
+      # ---- npm-audit: NPM Security Audit ----------------------------------
+      # The same command: the audit reads package-lock.json, installs
+      # nothing, and reports without failing the run (`|| true`), as on
+      # GitHub.
+      NPM_AUDIT:
+        kind: ContainerRun
+        name: NPM Security Audit
+        needs: [START]
+        image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/node:24-slim@sha256:c86ecead9e55a5210ac1727de38a4ca840bf03dcaf34dc9749addbf383b1920c
+        shell: true
+        command:
+          - |
+            set -eu
+            cp -a /workspace/. /src/ && cd /src
+            npm audit --audit-level=moderate || true
+        volumes:
+          - { name: tree, mount_path: /workspace, read_only: true }
+        resources: { cpu: 1000, memory: 2Gi, timeout: 10m }
+        network:
+          egress:
+            - preset: npm
+        transitions: []
