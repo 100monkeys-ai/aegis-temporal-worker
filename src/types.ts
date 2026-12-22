@@ -895,6 +895,12 @@ export interface ImageBuildAnswer {
   duration_ms: number;
   log: string;
   sentence?: string;
+  /**
+   * The task queue only the build host's worker polls, when it polls one
+   * (AEGIS ADR-174 D6): the run's later states that use an unpushed image are
+   * sent to it.
+   */
+  task_queue?: string;
 }
 
 /**

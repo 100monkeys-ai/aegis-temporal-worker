@@ -24,6 +24,24 @@ describe("config", () => {
     expect(config.logging.level).toBe("info");
   });
 
+  it("reads the node's id, which names the queue of its node's own, from AEGIS_NODE_ID", async () => {
+    vi.resetModules();
+
+    process.env.DATABASE_URL =
+      "postgresql://temporal:temporal@localhost:5432/aegis";
+    process.env.AEGIS_NODE_ID = "11111111-2222-4333-8444-555555555555";
+
+    try {
+      const { config } = await import("./config.js");
+
+      expect(config.temporal.nodeId).toBe(
+        "11111111-2222-4333-8444-555555555555",
+      );
+    } finally {
+      delete process.env.AEGIS_NODE_ID;
+    }
+  });
+
   it("starts without a Keycloak service account when none of its variables is set", async () => {
     vi.resetModules();
 

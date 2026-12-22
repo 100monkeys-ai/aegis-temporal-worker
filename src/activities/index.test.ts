@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExecuteContainerRunResponse } from "../types.js";
 
 const {
@@ -73,6 +73,7 @@ vi.mock("./workflow-activities.js", () => ({
 
 import { ApplicationFailure, CancelledFailure } from "@temporalio/activity";
 import * as activitiesModule from "./index.js";
+import { advertiseNodeTaskQueue } from "../placement.js";
 import {
   executeAgentActivity,
   executeParallelAgentsActivity,
@@ -1821,6 +1822,42 @@ describe("runImageBuildActivity", () => {
       duration_ms: 0,
       log: "",
       sentence: "node node-1 is not a build host",
+    });
+  });
+
+  // AEGIS ADR-174 D6: the run's later states that use an unpushed image are
+  // sent to the queue of the worker beside its build host.
+  describe("with a queue of its node's own polled", () => {
+    beforeEach(() => advertiseNodeTaskQueue("aegis-agents@node-2"));
+    afterEach(() => advertiseNodeTaskQueue(undefined));
+
+    it("answers a built image with that queue", async () => {
+      runImageBuildMock.mockResolvedValue({
+        outcome: "IMAGE_BUILD_OUTCOME_BUILT",
+        image: `sha256:${"c".repeat(64)}`,
+        image_id: `sha256:${"c".repeat(64)}`,
+        node_id: "node-2",
+        duration_ms: 5,
+        log: "",
+      });
+
+      const answer = await activitiesModule.runImageBuildActivity(params);
+
+      expect(answer.task_queue).toBe("aegis-agents@node-2");
+    });
+
+    it("answers a build that built nothing without it", async () => {
+      runImageBuildMock.mockResolvedValue({
+        outcome: "IMAGE_BUILD_OUTCOME_REFUSED",
+        node_id: "node-2",
+        duration_ms: 0,
+        log: "",
+        sentence: "node node-2 is not a build host",
+      });
+
+      const answer = await activitiesModule.runImageBuildActivity(params);
+
+      expect(answer).not.toHaveProperty("task_queue");
     });
   });
 });

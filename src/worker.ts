@@ -10,6 +10,7 @@ import * as activitiesModule from "./activities/index.js";
 import { instrumentActivity } from "./observability/metrics.js";
 import { platformConfigFromEnv } from "./platform/config.js";
 import { startPlatform } from "./platform/client.js";
+import { advertiseNodeTaskQueue, nodeTaskQueue } from "./placement.js";
 
 /**
  * Wrap every exported activity function with Prometheus instrumentation.
@@ -86,8 +87,34 @@ export async function startWorker(): Promise<void> {
       "Temporal worker created successfully",
     );
 
+    // AEGIS ADR-174 D6: an image built with no publish binding stays on this
+    // node, so the run's later states that use it are sent to a queue only
+    // this node's worker polls. Activities only: the run's workflow tasks stay
+    // on the run's queue.
+    const nodeQueue = nodeTaskQueue(
+      config.temporal.taskQueue,
+      config.temporal.nodeId,
+    );
+    const nodeWorker = nodeQueue
+      ? await Worker.create({
+          connection,
+          namespace: config.temporal.namespace,
+          taskQueue: nodeQueue,
+          activities,
+          maxConcurrentActivityTaskExecutions:
+            config.worker.maxConcurrentActivityTaskExecutions,
+        })
+      : undefined;
+    if (nodeQueue) {
+      advertiseNodeTaskQueue(nodeQueue);
+      logger.info({ taskQueue: nodeQueue }, "Node task queue worker created");
+    }
+
     // Start worker
-    await worker.run();
+    await Promise.all([
+      worker.run(),
+      ...(nodeWorker ? [nodeWorker.run()] : []),
+    ]);
 
     logger.info("Temporal worker is running");
   } catch (error) {

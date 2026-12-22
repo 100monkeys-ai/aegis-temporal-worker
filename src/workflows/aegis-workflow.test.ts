@@ -382,6 +382,52 @@ describe("aegis_workflow container orchestration behavior", () => {
       });
     });
 
+    it("renders a service's image against the blackboard, as its env is", async () => {
+      const image = `sha256:${"e".repeat(64)}`;
+      activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+        baseDefinition(
+          {
+            TEST: {
+              kind: "ContainerRun",
+              container_run_name: "test",
+              container_run_image: "node:24",
+              container_run_command: ["npm", "test"],
+              services: [
+                {
+                  name: "pgbouncer",
+                  image: "{{{input.pgbouncer}}}",
+                  ports: [6432],
+                },
+              ],
+              transitions: [],
+            },
+          },
+          "TEST",
+        ),
+      );
+      activityMocks.startStateServicesActivity.mockResolvedValue({
+        services: [],
+      });
+      activityMocks.executeContainerRunActivity.mockResolvedValue({
+        exit_code: 0,
+        stdout: "",
+        stderr: "",
+        duration_ms: 1,
+        attempts: 1,
+      });
+      activityMocks.stopStateServicesActivity.mockResolvedValue({ removed: 1 });
+
+      await aegis_workflow({
+        workflow_id: "wf-1",
+        input: { pgbouncer: image },
+      });
+
+      expect(
+        activityMocks.startStateServicesActivity.mock.calls[0][0].services[0]
+          .image,
+      ).toBe(image);
+    });
+
     it("stops them when the step fails", async () => {
       activityMocks.fetchWorkflowDefinition.mockResolvedValue(withPostgres());
       activityMocks.startStateServicesActivity.mockResolvedValue({
@@ -6593,6 +6639,234 @@ describe("an ImageBuild state builds its image through RunImageBuild", () => {
 
     expect(activityMocks.runImageBuildActivity).not.toHaveBeenCalled();
     expect(result.status).toBe("failed");
+  });
+});
+
+// AEGIS ADR-174 D6: an image built with no publish binding stays in its build
+// host's store as `sha256:<id>`, so the run's later states that name it run on
+// that host. Every member's worker polls the run's queue, so the state that
+// uses the image is sent to the build host's own queue, which the build's
+// worker answered.
+describe("an unpushed image's later states run on its build host", () => {
+  beforeEach(() => {
+    for (const fn of Object.values(activityMocks)) {
+      fn.mockReset();
+    }
+    vi.mocked(proxyActivities).mockClear();
+    activityProxyReads.length = 0;
+    activityMocks.publishEventActivity.mockResolvedValue(undefined);
+    activityMocks.startStateServicesActivity.mockResolvedValue({
+      services: [],
+    });
+    activityMocks.stopStateServicesActivity.mockResolvedValue({ removed: 1 });
+    activityMocks.executeContainerRunActivity.mockResolvedValue({
+      exit_code: 0,
+      stdout: "",
+      stderr: "",
+      duration_ms: 1,
+      attempts: 1,
+    });
+  });
+
+  const local = (c: string) => `sha256:${c.repeat(64)}`;
+  const queueOf = (node: string) => `aegis-agents@${node}`;
+
+  function built(
+    image: string,
+    node: string,
+    extra: Record<string, unknown> = {},
+  ) {
+    return {
+      outcome: "built",
+      image,
+      image_id: image,
+      node_id: node,
+      duration_ms: 5,
+      log: "",
+      ...extra,
+    };
+  }
+
+  function build(next: string, buildArgs: Record<string, string> = {}) {
+    return {
+      kind: "ImageBuild" as const,
+      image_build: {
+        name: "pgbouncer",
+        source: { tree: "repos/aegis-orchestrator", revision: "8401" },
+        context: ".",
+        file: "docker/pgbouncer/Dockerfile",
+        build_args: buildArgs,
+        destination: "aegis/pgbouncer",
+      },
+      transitions: [{ condition: "on_success" as const, target: next }],
+    };
+  }
+
+  function test(image: string, serviceImage: string) {
+    return {
+      kind: "ContainerRun" as const,
+      container_run_name: "test",
+      container_run_image: image,
+      container_run_command: ["cargo", "test"],
+      services: [{ name: "pgbouncer", image: serviceImage, ports: [6432] }],
+      transitions: [],
+    };
+  }
+
+  /** The task queue of each proxy the run took `activity` from. */
+  const queuesOf = (activity: string) =>
+    activityProxyReads
+      .filter((read) => read.activity === activity)
+      .map((read) => (read.options as { taskQueue?: string }).taskQueue);
+
+  it("runs the state that uses the image, and its services, on the build host's queue", async () => {
+    activityMocks.runImageBuildActivity.mockResolvedValue(
+      built(local("c"), "node-2", { task_queue: queueOf("node-2") }),
+    );
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          PGBOUNCER_IMAGE: build("TEST"),
+          TEST: test("rust:1", "{{{PGBOUNCER_IMAGE.output.image}}}"),
+        },
+        "PGBOUNCER_IMAGE",
+      ),
+    );
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("completed");
+    expect(result.blackboard?.PGBOUNCER_IMAGE.output.task_queue).toBe(
+      queueOf("node-2"),
+    );
+    expect(
+      activityMocks.startStateServicesActivity.mock.calls[0][0].services[0]
+        .image,
+    ).toBe(local("c"));
+    expect(queuesOf("startStateServicesActivity")).toEqual([
+      queueOf("node-2"),
+    ]);
+    expect(queuesOf("executeContainerRunActivity")).toEqual([
+      queueOf("node-2"),
+    ]);
+    expect(queuesOf("stopStateServicesActivity")).toEqual([
+      queueOf("node-2"),
+    ]);
+  });
+
+  it("runs a later build whose build argument names the image on the same host", async () => {
+    activityMocks.runImageBuildActivity
+      .mockResolvedValueOnce(
+        built(local("a"), "node-1", { task_queue: queueOf("node-1") }),
+      )
+      .mockResolvedValueOnce(
+        built(local("b"), "node-1", { task_queue: queueOf("node-1") }),
+      );
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          BASE_IMAGE: build("APP_IMAGE"),
+          APP_IMAGE: {
+            ...build("TEST", { BASE: "{{{BASE_IMAGE.output.image}}}" }),
+          },
+          TEST: test("{{{APP_IMAGE.output.image}}}", "postgres:17"),
+        },
+        "BASE_IMAGE",
+      ),
+    );
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("completed");
+    expect(queuesOf("runImageBuildActivity")).toEqual([
+      undefined,
+      queueOf("node-1"),
+    ]);
+    expect(queuesOf("executeContainerRunActivity")).toEqual([
+      queueOf("node-1"),
+    ]);
+  });
+
+  it("keeps the run's own queue for a state that uses a pushed image", async () => {
+    const pushed = `registry.example/aegis/pgbouncer@${local("d")}`;
+    activityMocks.runImageBuildActivity.mockResolvedValue(
+      built(pushed, "node-1", {
+        image_id: local("e"),
+        registry: "registry.example",
+        digest: local("d"),
+        task_queue: queueOf("node-1"),
+      }),
+    );
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          PGBOUNCER_IMAGE: build("TEST"),
+          TEST: test("rust:1", "{{{PGBOUNCER_IMAGE.output.image}}}"),
+        },
+        "PGBOUNCER_IMAGE",
+      ),
+    );
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("completed");
+    expect(result.blackboard?.PGBOUNCER_IMAGE.output).not.toHaveProperty(
+      "task_queue",
+    );
+    expect(queuesOf("startStateServicesActivity")).toEqual([undefined]);
+    expect(queuesOf("executeContainerRunActivity")).toEqual([undefined]);
+  });
+
+  it("keeps the run's own queue when the build's worker polls no queue of its node's", async () => {
+    activityMocks.runImageBuildActivity.mockResolvedValue(
+      built(local("c"), "node-1"),
+    );
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          PGBOUNCER_IMAGE: build("TEST"),
+          TEST: test("rust:1", "{{{PGBOUNCER_IMAGE.output.image}}}"),
+        },
+        "PGBOUNCER_IMAGE",
+      ),
+    );
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("completed");
+    expect(queuesOf("executeContainerRunActivity")).toEqual([undefined]);
+  });
+
+  it("fails a state that uses unpushed images built on two hosts, and starts none of it", async () => {
+    activityMocks.runImageBuildActivity
+      .mockResolvedValueOnce(
+        built(local("a"), "node-1", { task_queue: queueOf("node-1") }),
+      )
+      .mockResolvedValueOnce(
+        built(local("b"), "node-2", { task_queue: queueOf("node-2") }),
+      );
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          APP_IMAGE: build("PGBOUNCER_IMAGE"),
+          PGBOUNCER_IMAGE: build("TEST"),
+          TEST: test(
+            "{{{APP_IMAGE.output.image}}}",
+            "{{{PGBOUNCER_IMAGE.output.image}}}",
+          ),
+        },
+        "APP_IMAGE",
+      ),
+    );
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("failed");
+    expect(result.error).toContain(
+      "state TEST uses unpushed images built on different hosts",
+    );
+    expect(activityMocks.startStateServicesActivity).not.toHaveBeenCalled();
+    expect(activityMocks.executeContainerRunActivity).not.toHaveBeenCalled();
   });
 });
 

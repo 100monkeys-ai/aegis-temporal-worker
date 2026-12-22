@@ -13,6 +13,10 @@ const configSchema = z.object({
     address: z.string().default("localhost:7233"),
     namespace: z.string().default("default"),
     taskQueue: z.string().default("aegis-agents"),
+    // The node this worker runs beside (its core's spec.node.id): it also
+    // polls `<taskQueue>@<nodeId>`, the queue of its node's own (AEGIS ADR-174
+    // D6). Unset or empty, it polls the run's queue alone.
+    nodeId: z.string().optional(),
   }),
   database: z.object({
     url: z.string(),
@@ -99,6 +103,7 @@ function loadConfig(): Config {
       address: process.env.TEMPORAL_ADDRESS,
       namespace: process.env.TEMPORAL_NAMESPACE,
       taskQueue: process.env.TEMPORAL_TASK_QUEUE,
+      nodeId: process.env.AEGIS_NODE_ID,
     },
     database: {
       url: process.env.DATABASE_URL,

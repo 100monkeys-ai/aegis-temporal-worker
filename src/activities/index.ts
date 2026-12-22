@@ -30,6 +30,7 @@ import type {
   StopStateServicesRequest,
 } from "../types.js";
 import { fetchWorkflowDefinition } from "./workflow-activities.js";
+import { advertisedNodeTaskQueue } from "../placement.js";
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -1606,5 +1607,9 @@ export async function runImageBuildActivity(
   ] as const) {
     if (response[key]) answer[key] = response[key];
   }
+  // AEGIS ADR-174 D6: an image is kept on this node unless it is pushed; the
+  // queue only this node's worker polls lets the run's later states follow it.
+  const nodeQueue = advertisedNodeTaskQueue();
+  if (answer.outcome === "built" && nodeQueue) answer.task_queue = nodeQueue;
   return answer;
 }

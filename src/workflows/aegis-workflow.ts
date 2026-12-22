@@ -29,6 +29,11 @@ import type {
 } from "../types.js";
 import * as activities from "../activities/index.js";
 import { RunGroups } from "./concurrency-group.js";
+import {
+  buildHostQueue,
+  stateImageTexts,
+  unpushedImageQueues,
+} from "./build-host.js";
 
 /** A step's cache, its keys rendered against the blackboard (AEGIS ADR-050,
  *  Update of 2026-12-21, E7 item 1). */
@@ -171,14 +176,16 @@ function parallelAgentsActivity(limitSeconds: number) {
  * The activities that run a ContainerRun or ParallelContainerRun state: their
  * limit is the state's bound plus a margin, so the state's timeout, which
  * the container's own timeout never outlasts, ends the step, not the ten
- * minutes of the other activities.
+ * minutes of the other activities. With `taskQueue`, they run on the build
+ * host whose unpushed image the state uses (AEGIS ADR-174 D6).
  */
-function containerRunActivities(boundSeconds: number) {
+function containerRunActivities(boundSeconds: number, taskQueue?: string) {
   return proxyActivities<typeof activities>({
     startToCloseTimeout: `${boundSeconds + CONTAINER_RUN_MARGIN_SECONDS} seconds`,
     retry: {
       maximumAttempts: 3,
     },
+    ...(taskQueue ? { taskQueue } : {}),
   });
 }
 
@@ -186,10 +193,23 @@ function containerRunActivities(boundSeconds: number) {
  * The activity that removes a state's services: short, retried, and run even
  * when the state is cancelled, so a cancelled run leaves no database running.
  */
-const { stopStateServicesActivity } = proxyActivities<typeof activities>({
+const STOP_STATE_SERVICES_OPTIONS = {
   startToCloseTimeout: "2 minutes",
   retry: { maximumAttempts: 5 },
-});
+};
+const { stopStateServicesActivity } = proxyActivities<typeof activities>(
+  STOP_STATE_SERVICES_OPTIONS,
+);
+
+/** Removes a state's services on the queue they started on. */
+function stopStateServicesActivityOn(taskQueue: string | undefined) {
+  return taskQueue
+    ? proxyActivities<typeof activities>({
+        ...STOP_STATE_SERVICES_OPTIONS,
+        taskQueue,
+      }).stopStateServicesActivity
+    : stopStateServicesActivity;
+}
 
 /**
  * Run `step` with the state's services (AEGIS ADR-169, Update of 2026-12-19,
@@ -197,7 +217,8 @@ const { stopStateServicesActivity } = proxyActivities<typeof activities>({
  * start once every declared port accepts a connection, and they are removed
  * when the state ends, whatever its outcome. A service that does not start
  * fails the state with "service <name> of state <STATE> did not start:
- * <reason>".
+ * <reason>". With `taskQueue`, the services start and stop on the build host
+ * whose unpushed image the state uses (AEGIS ADR-174 D6).
  */
 async function withStateServices<T>(
   state: WorkflowState,
@@ -206,6 +227,7 @@ async function withStateServices<T>(
   executionId: string,
   bound: StateBound,
   step: () => Promise<T>,
+  taskQueue?: string,
 ): Promise<T> {
   if (!state.services || state.services.length === 0) return await step();
   const ids = {
@@ -215,7 +237,7 @@ async function withStateServices<T>(
   };
   const services = state.services.map((service) => ({
     name: service.name,
-    image: service.image,
+    image: renderTemplate(service.image, blackboard),
     env: Object.fromEntries(
       Object.entries(service.env ?? {}).map(([k, v]) => [
         k,
@@ -229,7 +251,10 @@ async function withStateServices<T>(
   }));
   try {
     try {
-      await containerRunActivities(bound.seconds).startStateServicesActivity({
+      await containerRunActivities(
+        bound.seconds,
+        taskQueue,
+      ).startStateServicesActivity({
         ...ids,
         services,
       });
@@ -239,7 +264,7 @@ async function withStateServices<T>(
     return await step();
   } finally {
     await CancellationScope.nonCancellable(() =>
-      stopStateServicesActivity(ids),
+      stopStateServicesActivityOn(taskQueue)(ids),
     );
   }
 }
@@ -263,13 +288,16 @@ const CONTAINER_RUN_MARGIN_SECONDS = 60;
  * the state's bound, which the build is also sent and stops at, plus a
  * margin. It retries only a transport error, since every outcome of a build
  * is answered, not thrown; a build sent again builds from the host's cache.
+ * With `taskQueue`, it runs on the build host whose unpushed image a build
+ * argument names (AEGIS ADR-174 D6).
  */
-function imageBuildActivity(boundSeconds: number) {
+function imageBuildActivity(boundSeconds: number, taskQueue?: string) {
   return proxyActivities<typeof activities>({
     startToCloseTimeout: `${boundSeconds + IMAGE_BUILD_MARGIN_SECONDS} seconds`,
     retry: {
       maximumAttempts: 3,
     },
+    ...(taskQueue ? { taskQueue } : {}),
   }).runImageBuildActivity;
 }
 
@@ -812,6 +840,7 @@ async function runImageBuildStep(
   executionId: string,
   blackboard: Blackboard,
   bound: StateBound,
+  taskQueue?: string,
 ): Promise<any> {
   const build = state.image_build;
   if (!build || !build.source) {
@@ -847,7 +876,7 @@ async function runImageBuildStep(
 
   let answer: ImageBuildAnswer;
   try {
-    answer = await imageBuildActivity(bound.seconds)(params);
+    answer = await imageBuildActivity(bound.seconds, taskQueue)(params);
   } catch (error) {
     const sentence = `image build: ${failureWithCauses(error)}`;
     return {
@@ -864,6 +893,11 @@ async function runImageBuildStep(
     }
     output.node_id = answer.node_id;
     output.duration_ms = answer.duration_ms;
+    // AEGIS ADR-174 D6: an unpushed image is kept on its build host, so the
+    // run's later states that use it are sent to that host's queue.
+    if (answer.task_queue && answer.image.startsWith("sha256:")) {
+      output.task_queue = answer.task_queue;
+    }
     return { status: "success", exit_code: 0, output };
   }
   const sentence =
@@ -1408,6 +1442,15 @@ async function runAegisWorkflow(
           }
           try {
             await emit("WorkflowStateEntered", { state_name: stateName });
+            // AEGIS ADR-174 D6: a state that uses an unpushed image runs, with
+            // its services, on the host that built it.
+            const taskQueue = buildHostQueue(
+              stateName,
+              stateImageTexts(state, (text) =>
+                renderTemplate(text, blackboard),
+              ),
+              unpushedImageQueues(blackboard),
+            );
             return await runWithinStateTimeout(state, stateName, (bound) =>
               withStateServices(
                 state,
@@ -1426,7 +1469,9 @@ async function runAegisWorkflow(
                     Object.keys(definition.states),
                     bound,
                     security_context_name,
+                    taskQueue,
                   ),
+                taskQueue,
               ),
             );
           } finally {
@@ -1665,6 +1710,7 @@ async function executeState(
   stateNames: readonly string[],
   bound: StateBound,
   securityContextName?: string,
+  taskQueue?: string,
 ): Promise<any> {
   switch (state.kind) {
     case "Agent":
@@ -2203,6 +2249,7 @@ async function executeState(
 
       const crResult = await containerRunActivities(
         bound.seconds,
+        taskQueue,
       ).executeContainerRunActivity({
         execution_id: executionId,
         state_name: stateName,
@@ -2367,6 +2414,7 @@ async function executeState(
 
       const pcrResult = await containerRunActivities(
         bound.seconds,
+        taskQueue,
       ).executeParallelContainerRunActivity({
         execution_id: executionId,
         state_name: stateName,
@@ -2523,6 +2571,7 @@ async function executeState(
         executionId,
         blackboard,
         bound,
+        taskQueue,
       );
 
     default:
