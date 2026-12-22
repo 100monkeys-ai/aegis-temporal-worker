@@ -7414,9 +7414,11 @@ describe("the ephemeral workspace of a cancelled run is destroyed (ADR-087 D4)",
 // AEGIS ADR-087 D2 (aegis-architecture ITEM-104): the intent-to-execution
 // pipeline as the orchestrator sends `builtin-intent-to-execution` to the
 // worker: WRITE_CODE, VALIDATE_CODE (a custom `valid` route to EXECUTE_CODE,
-// back to WRITE_CODE otherwise), EXECUTE_CODE, and the terminal WRITE_FAILED
-// and EXECUTION_FAILED that say `outcome: failed`. A success, a validator
-// retry, a visit-limit termination and both failure ends.
+// back to WRITE_CODE otherwise), EXECUTE_CODE, a runtime error written again
+// twice through RUNTIME_ERROR and RETRY_AFTER_RUNTIME_ERROR_1 and _2, and the
+// terminal WRITE_FAILED and EXECUTION_FAILED that say `outcome: failed`. A
+// success, a validator retry, a visit-limit termination, a runtime retry and
+// both failure ends.
 describe("the intent-to-execution pipeline (ADR-087 D2)", () => {
   const pipeline = (): TemporalWorkflowDefinition => ({
     ...baseDefinition(
@@ -7459,8 +7461,40 @@ describe("the intent-to-execution pipeline (ADR-087 D2)", () => {
             required: true,
           } as any,
           transitions: [
-            { condition: "exit_code_non_zero", target: "EXECUTION_FAILED" },
+            { condition: "exit_code_non_zero", target: "RUNTIME_ERROR" },
           ],
+        },
+        RUNTIME_ERROR: {
+          kind: "Action",
+          action: "update_blackboard",
+          args: {
+            runtime_exit_code: "{{blackboard.EXECUTE_CODE.output.exit_code}}",
+          },
+          transitions: [
+            {
+              condition: "custom",
+              expression: "blackboard.RETRY_AFTER_RUNTIME_ERROR_2",
+              target: "EXECUTION_FAILED",
+            },
+            {
+              condition: "custom",
+              expression: "blackboard.RETRY_AFTER_RUNTIME_ERROR_1",
+              target: "RETRY_AFTER_RUNTIME_ERROR_2",
+            },
+            { condition: "always", target: "RETRY_AFTER_RUNTIME_ERROR_1" },
+          ],
+        },
+        RETRY_AFTER_RUNTIME_ERROR_1: {
+          kind: "Action",
+          action: "update_blackboard",
+          args: { runtime_retries: "1" },
+          transitions: [{ condition: "on_success", target: "WRITE_CODE" }],
+        },
+        RETRY_AFTER_RUNTIME_ERROR_2: {
+          kind: "Action",
+          action: "update_blackboard",
+          args: { runtime_retries: "2" },
+          transitions: [{ condition: "on_success", target: "WRITE_CODE" }],
         },
         WRITE_FAILED: {
           kind: "Action",
@@ -7607,7 +7641,7 @@ describe("the intent-to-execution pipeline (ADR-087 D2)", () => {
     );
   });
 
-  it("ends the run failed in EXECUTION_FAILED when the code exits non-zero, without writing it again", async () => {
+  it("writes the code again after a runtime error, twice, then ends the run failed in EXECUTION_FAILED", async () => {
     activityMocks.executeContainerRunActivity.mockResolvedValue({
       exit_code: 1,
       stdout: "",
@@ -7624,9 +7658,36 @@ describe("the intent-to-execution pipeline (ADR-087 D2)", () => {
     expect(ran).toEqual([
       "aegis-python-executor-agent",
       "aegis-code-validator-agent",
+      "aegis-python-executor-agent",
+      "aegis-code-validator-agent",
+      "aegis-python-executor-agent",
+      "aegis-code-validator-agent",
     ]);
+    expect(activityMocks.executeContainerRunActivity).toHaveBeenCalledTimes(3);
     expect(activityMocks.publishEventActivity).not.toHaveBeenCalledWith(
       expect.objectContaining({ event_type: "WorkflowExecutionCompleted" }),
     );
+  });
+
+  it("completes when the code written again after a runtime error exits 0", async () => {
+    activityMocks.executeContainerRunActivity.mockResolvedValueOnce({
+      exit_code: 1,
+      stdout: "",
+      stderr: "KeyError: 'a'",
+      duration_ms: 5,
+      attempts: 1,
+    });
+
+    const result = await run();
+
+    expect(result.status).toBe("completed");
+    expect(ran).toEqual([
+      "aegis-python-executor-agent",
+      "aegis-code-validator-agent",
+      "aegis-python-executor-agent",
+      "aegis-code-validator-agent",
+    ]);
+    expect(activityMocks.executeContainerRunActivity).toHaveBeenCalledTimes(2);
+    expect(result.blackboard?.RETRY_AFTER_RUNTIME_ERROR_1).toBeDefined();
   });
 });
