@@ -2889,15 +2889,64 @@ async function evaluateCondition(
   }
 }
 
-function renderTemplate(tmpl: string, ctx: any): string {
+/**
+ * The blackboard's template engine (AEGIS DEC-31 c3, CLAUSE-474): templates
+ * compile in strict mode, so a missing key in a value expression (the typo
+ * `{{GENRATE.output}}`) fails instead of rendering empty. A path read as a
+ * helper's parameter (`{{#if human.feedback}}`, `{{default X.y "n/a"}}`) reads
+ * a missing step as undefined, as the orchestrator's strict Handlebars does,
+ * so optional values stay testable: handlebars.js strict mode alone reads
+ * such a path without a null check and throws a TypeError. Its helpers are
+ * the ones registered above.
+ */
+type TemplateCompiler = new (...args: any[]) => {
+  nameLookup(parent: unknown, name: string, type?: string): unknown;
+};
+const strictTemplates = Handlebars.create();
+strictTemplates.registerHelper(Handlebars.helpers);
+{
+  const env = strictTemplates as unknown as {
+    JavaScriptCompiler: TemplateCompiler;
+  };
+  const Base = env.JavaScriptCompiler;
+  class NullSafeLookupCompiler extends Base {
+    nameLookup(parent: unknown, name: string, type?: string): unknown {
+      const lookup = super.nameLookup(parent, name, type);
+      if (type !== "context" && type !== "data") return lookup;
+      return ["(", parent, " != null ? ", lookup, " : undefined)"];
+    }
+  }
+  // Child programs (block bodies) compile with the same class.
+  (NullSafeLookupCompiler.prototype as unknown as { compiler: unknown }).compiler =
+    NullSafeLookupCompiler;
+  env.JavaScriptCompiler = NullSafeLookupCompiler;
+}
+
+/**
+ * Render a blackboard template strictly. A template that fails (a missing
+ * key, or bad syntax) answers the error placeholder `{{ ERROR: <error> }}`
+ * and logs the error with its template, so the workflow goes on with a
+ * visible failure instead of crashing or silently blanking (AEGIS DEC-31 c3;
+ * ADR-031 "Error Handling Strategy").
+ */
+function renderStrict(tmpl: string, ctx: any, noEscape: boolean): string {
   // Expose the full context under a `blackboard` key so workflow YAML templates
   // can reference state results via either `{{EXECUTE_CODE.output.stdout}}` or
-  // `{{blackboard.EXECUTE_CODE.output.stdout}}`.  Without this, any template
-  // that uses the `blackboard.X` path style silently resolves to an empty string
-  // because there is no `blackboard` property on the top-level context object,
-  // causing downstream agents to receive truncated or empty inputs.
+  // `{{blackboard.EXECUTE_CODE.output.stdout}}`.
   const enrichedCtx = { ...ctx, blackboard: ctx };
-  return Handlebars.compile(tmpl)(enrichedCtx);
+  try {
+    return strictTemplates.compile(tmpl, { strict: true, noEscape })(
+      enrichedCtx,
+    );
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err);
+    workflow.log.error("Template rendering failed", { template: tmpl, error });
+    return `{{ ERROR: ${error} }}`;
+  }
+}
+
+function renderTemplate(tmpl: string, ctx: any): string {
+  return renderStrict(tmpl, ctx, false);
 }
 
 /**
@@ -2909,8 +2958,7 @@ function renderTemplate(tmpl: string, ctx: any): string {
  * renderTemplate.
  */
 function renderTemplateRaw(tmpl: string, ctx: any): string {
-  const enrichedCtx = { ...ctx, blackboard: ctx };
-  return Handlebars.compile(tmpl, { noEscape: true })(enrichedCtx);
+  return renderStrict(tmpl, ctx, true);
 }
 
 /** A container command element: raw in argv mode, as today in shell mode. */

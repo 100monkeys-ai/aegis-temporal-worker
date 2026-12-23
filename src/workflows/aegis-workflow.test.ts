@@ -144,7 +144,12 @@ vi.mock("@temporalio/workflow", () => ({
   log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
 
-import { condition, proxyActivities, setHandler } from "@temporalio/workflow";
+import {
+  condition,
+  log as workflowLog,
+  proxyActivities,
+  setHandler,
+} from "@temporalio/workflow";
 import { aegis_workflow } from "./aegis-workflow.js";
 
 function baseDefinition(
@@ -2783,7 +2788,11 @@ describe("output template evaluation", () => {
     expect(result.final_output).toBeUndefined();
   });
 
-  it("renders missing blackboard key as empty string in output_template", async () => {
+  // AEGIS DEC-31 c3 (CLAUSE-474): rendering is strict, so a missing key fails
+  // instead of rendering empty; the failure answers the error placeholder
+  // (the workflow goes on) and logs the error with its template.
+  it("renders a missing blackboard key as the error placeholder in output_template, and logs it", async () => {
+    vi.mocked(workflowLog.error).mockClear();
     activityMocks.fetchWorkflowDefinition.mockResolvedValue({
       ...baseDefinition({
         BUILD: {
@@ -2810,7 +2819,12 @@ describe("output template evaluation", () => {
     const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
 
     expect(result.final_output?.present).toBe("build-ok");
-    expect(result.final_output?.missing).toBe("");
+    expect(result.status).toBe("completed");
+    expect(result.final_output?.missing).toMatch(/^\{\{ ERROR: .+ \}\}$/s);
+    expect(vi.mocked(workflowLog.error)).toHaveBeenCalledWith(
+      "Template rendering failed",
+      expect.objectContaining({ template: "{{NONEXISTENT.output.value}}" }),
+    );
   });
 });
 
@@ -6176,7 +6190,7 @@ describe("an Action state runs the workflow's own operation", () => {
   it.each([
     ["no prompt", undefined],
     ["an empty prompt", { prompt: "" }],
-    ["a prompt that renders empty", { prompt: "{{input.nothing}}" }],
+    ["a prompt that renders empty", { prompt: "{{#if input.nothing}}x{{/if}}" }],
     ["a prompt of spaces", { prompt: "   " }],
   ])(
     "'image_generate' with %s fails the state before any call",
