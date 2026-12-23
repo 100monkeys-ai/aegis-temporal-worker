@@ -6126,7 +6126,10 @@ describe("an Action state runs the workflow's own operation", () => {
           DRAW: {
             kind: "Action",
             action: "image_generate",
-            args: { prompt: "a monkey", size: "{{input.size}}" },
+            args: {
+              prompt: "a monkey",
+              size: "{{#if input.size}}{{input.size}}{{/if}}",
+            },
             transitions: [],
           },
         },
