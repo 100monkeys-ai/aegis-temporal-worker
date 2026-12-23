@@ -7673,6 +7673,67 @@ describe("a run's shared volumes are created, mounted by name and destroyed (ADR
     expect(destroyed).toEqual(["vol-1", "vol-2"]);
   });
 
+  it("mounts them by name in every step of a ParallelContainerRun, and leaves the run's repository as named", async () => {
+    const definition = twoSteps();
+    definition.states = {
+      TOOLS: {
+        kind: "ParallelContainerRun",
+        parallel_container_steps: [
+          {
+            name: "unit",
+            image: "python:3.12",
+            command: ["pytest", "unit"],
+            volumes: [
+              { name: "deps", mount_path: "/deps", read_only: true },
+              { name: "run-out", mount_path: "/out", read_only: false },
+            ],
+          },
+          {
+            name: "lint",
+            image: "python:3.12",
+            command: ["ruff", "check"],
+            volumes: [
+              { name: "repository", mount_path: "/src", read_only: true },
+              { name: "tree", mount_path: "/workspace", read_only: true },
+            ],
+          },
+          { name: "none", image: "python:3.12", command: ["true"] },
+        ],
+        transitions: [],
+      },
+    };
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(definition);
+    activityMocks.executeParallelContainerRunActivity.mockResolvedValue({
+      results: ["unit", "lint", "none"].map((name) => ({
+        name,
+        ...exited(0),
+      })),
+      overall_success: true,
+      succeeded: 3,
+      failed: 0,
+      completion: "all_succeed",
+    });
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("completed");
+    const { steps } =
+      activityMocks.executeParallelContainerRunActivity.mock.calls[0][0];
+    expect(
+      steps.map((step: { volumes?: unknown[] }) => step.volumes ?? []),
+    ).toEqual([
+      [
+        { name: "vol-2", mount_path: "/deps", read_only: true },
+        { name: "vol-1", mount_path: "/out", read_only: false },
+      ],
+      [
+        { name: "repository", mount_path: "/src", read_only: true },
+        { name: "tree", mount_path: "/workspace", read_only: true },
+      ],
+      [],
+    ]);
+  });
+
   it("destroys every shared volume once when a step fails", async () => {
     activityMocks.fetchWorkflowDefinition.mockResolvedValue(twoSteps());
     activityMocks.executeContainerRunActivity.mockResolvedValue(exited(1));

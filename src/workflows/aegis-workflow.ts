@@ -24,6 +24,7 @@ import type {
   HumanSignal,
   RunHostActionResponse,
   ContainerResources,
+  ContainerVolumeMount,
   TemporalWorkflowDefinition,
   ImageBuildAnswer,
   StepCache,
@@ -1062,6 +1063,23 @@ async function runHostActionStep(
  */
 function namesRunRepository(volumeName: string): boolean {
   return volumeName === "repository" || volumeName.startsWith("repository:");
+}
+
+/**
+ * A container step's volume entries as the orchestrator is sent them: an
+ * entry named for a volume of the run on the blackboard (`<name>_volume_id`:
+ * its workspace, or a `spec.storage.shared_volumes` entry, AEGIS ADR-050)
+ * names it by its id, and any other keeps the name it was written with.
+ */
+function runVolumes(
+  volumes: ContainerVolumeMount[] | undefined,
+  blackboard: Blackboard,
+): ContainerVolumeMount[] {
+  return (volumes ?? []).map((volume) => {
+    if (namesRunRepository(volume.name)) return { ...volume };
+    const id = blackboard[`${volume.name}_volume_id`] as string | undefined;
+    return { ...volume, name: id ?? volume.name };
+  });
 }
 
 /**
@@ -2342,15 +2360,7 @@ async function executeState(
         command: renderedCommand,
         env: crEnv,
         workdir: renderedWorkdir,
-        volumes: (state.container_run_volumes ?? []).map((vm) => {
-          if (namesRunRepository(vm.name)) {
-            return { ...vm };
-          }
-          const resolvedName =
-            (blackboard[`${vm.name}_volume_id`] as string | undefined) ??
-            vm.name;
-          return { ...vm, name: resolvedName };
-        }),
+        volumes: runVolumes(state.container_run_volumes, blackboard),
         resources: containerResourcesWithin(
           state.container_run_resources,
           bound.seconds,
@@ -2479,7 +2489,7 @@ async function executeState(
               ]),
             )
           : undefined,
-        volumes: step.volumes,
+        volumes: runVolumes(step.volumes, blackboard),
         resources: containerResourcesWithin(step.resources, bound.seconds),
         registry_credentials: step.registry_credentials,
         shell: step.shell,
