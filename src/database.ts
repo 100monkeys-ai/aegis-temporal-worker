@@ -9,6 +9,22 @@ import { config } from "./config.js";
 import { logger } from "./logger.js";
 import type { TemporalWorkflowDefinition } from "./types.js";
 
+/**
+ * A registration named a `workflow_id` whose stored definition belongs to
+ * another tenant (AEGIS ITEM-198). Nothing was written.
+ */
+export class WorkflowTenantConflictError extends Error {
+  constructor(
+    readonly workflowId: string,
+    readonly tenantId: string,
+  ) {
+    super(
+      `Workflow ${workflowId} is registered to another tenant; tenant ${tenantId} cannot overwrite it`,
+    );
+    this.name = "WorkflowTenantConflictError";
+  }
+}
+
 export class Database {
   private pool: pkg.Pool;
 
@@ -69,12 +85,14 @@ export class Database {
         definition = EXCLUDED.definition,
         registered_at = NOW(),
         definition_hash = EXCLUDED.definition_hash
+      WHERE workflow_definitions.tenant_id = EXCLUDED.tenant_id
     `;
 
     const definitionHash = this.hashDefinition(definition);
 
+    let written: number | null;
     try {
-      await this.pool.query(query, [
+      const result = await this.pool.query(query, [
         definition.workflow_id,
         definition.tenant_id,
         definition.name,
@@ -83,15 +101,7 @@ export class Database {
         JSON.stringify(definition),
         definitionHash,
       ]);
-      logger.info(
-        {
-          workflow_id: definition.workflow_id,
-          tenant_id: definition.tenant_id,
-          name: definition.name,
-          version: definition.version,
-        },
-        "Workflow definition saved to database",
-      );
+      written = result.rowCount;
     } catch (error) {
       logger.error(
         {
@@ -105,6 +115,33 @@ export class Database {
       );
       throw error;
     }
+
+    // AEGIS ITEM-198: the conflict key is workflow_id alone, and the update is
+    // guarded by the stored tenant. A row another tenant owns is left as it
+    // was, no row is written, and the registration is refused.
+    if (written === 0) {
+      logger.warn(
+        {
+          workflow_id: definition.workflow_id,
+          tenant_id: definition.tenant_id,
+        },
+        "Refused a workflow registration over another tenant's definition",
+      );
+      throw new WorkflowTenantConflictError(
+        definition.workflow_id,
+        definition.tenant_id,
+      );
+    }
+
+    logger.info(
+      {
+        workflow_id: definition.workflow_id,
+        tenant_id: definition.tenant_id,
+        name: definition.name,
+        version: definition.version,
+      },
+      "Workflow definition saved to database",
+    );
   }
 
   /**

@@ -10,7 +10,7 @@ import express, {
 } from "express";
 import { config } from "./config.js";
 import { logger } from "./logger.js";
-import { database } from "./database.js";
+import { database, WorkflowTenantConflictError } from "./database.js";
 import type { TemporalWorkflowDefinition } from "./types.js";
 import { customExpressionErrors } from "./workflows/custom-expression.js";
 
@@ -105,6 +105,13 @@ app.post("/register-workflow", async (req: Request, res: Response) => {
       version: definition.version,
     });
   } catch (error) {
+    // AEGIS ITEM-198: the workflow_id is another tenant's; nothing was written.
+    if (error instanceof WorkflowTenantConflictError) {
+      return res.status(409).json({
+        error: "Workflow belongs to another tenant",
+        workflow_id: error.workflowId,
+      });
+    }
     logger.error({ error }, "Failed to register workflow");
     res.status(500).json({
       error: "Registration failed",

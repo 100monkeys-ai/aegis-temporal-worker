@@ -63,6 +63,51 @@ describe("Database.saveWorkflowDefinition", () => {
       expect.any(String),
     ]);
   });
+
+  // AEGIS ITEM-198: the upsert is keyed on workflow_id alone, so it must only
+  // update a row the registering tenant already owns; a registration naming
+  // another tenant's workflow_id writes no row and is refused.
+  it("updates only a row the registering tenant owns", async () => {
+    const { Database } = await import("./database.js");
+
+    queryMock.mockResolvedValueOnce({ rows: [], rowCount: 1 });
+
+    const database = new Database();
+    await database.saveWorkflowDefinition({
+      workflow_id: "wf-1",
+      tenant_id: "tenant-a",
+      name: "wf",
+      version: "1.0.0",
+      initial_state: "START",
+      context: {},
+      states: { START: { kind: "System", command: "echo ok", transitions: [] } },
+    });
+
+    const [sql] = queryMock.mock.calls[0] as [string, unknown[]];
+    expect(sql).toMatch(
+      /DO UPDATE SET[\s\S]*WHERE workflow_definitions\.tenant_id = EXCLUDED\.tenant_id/,
+    );
+  });
+
+  it("refuses a registration whose workflow_id another tenant owns", async () => {
+    const { Database } = await import("./database.js");
+
+    // The tenant guard on DO UPDATE matched no row: nothing was written.
+    queryMock.mockResolvedValueOnce({ rows: [], rowCount: 0 });
+
+    const database = new Database();
+    await expect(
+      database.saveWorkflowDefinition({
+        workflow_id: "wf-owned-by-tenant-b",
+        tenant_id: "tenant-a",
+        name: "wf",
+        version: "1.0.0",
+        initial_state: "START",
+        context: {},
+        states: { START: { kind: "System", command: "echo ok", transitions: [] } },
+      }),
+    ).rejects.toMatchObject({ name: "WorkflowTenantConflictError" });
+  });
 });
 
 // AEGIS ITEM-93: a run loads a definition only within its own tenant, or a
