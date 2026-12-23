@@ -325,6 +325,124 @@ describe("aegis_workflow container orchestration behavior", () => {
     });
   });
 
+  // zaru ITEM-1467 (option (a), security coordinator W86 under the re-triage
+  // rule): container command elements and env values travel as an argv array
+  // and an env map, never through HTML. HTML-escaping corrupted them
+  // (`&` became `&amp;`) and protected nothing. Env values and argv-mode
+  // command elements render raw; shell-mode command elements (ADR-050
+  // `sh -c`) keep today's handling.
+  describe("container command and env rendering", () => {
+    const raw = 'a&b <c> "d"';
+    const ok = {
+      exit_code: 0,
+      stdout: "",
+      stderr: "",
+      duration_ms: 1,
+      attempts: 1,
+    };
+
+    it("sends a ContainerRun argument and env value unchanged in argv mode", async () => {
+      activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+        baseDefinition(
+          {
+            RUN: {
+              kind: "ContainerRun",
+              container_run_image: "alpine:3",
+              container_run_command: ["echo", "{{input.q}}"],
+              container_run_env: { Q: "{{input.q}}" },
+              transitions: [],
+            },
+          },
+          "RUN",
+        ),
+      );
+      activityMocks.executeContainerRunActivity.mockResolvedValue(ok);
+
+      await aegis_workflow({ workflow_id: "wf-1", input: { q: raw } });
+
+      const sent = activityMocks.executeContainerRunActivity.mock.calls[0][0];
+      expect(sent.command).toEqual(["echo", raw]);
+      expect(sent.env.Q).toBe(raw);
+    });
+
+    it("keeps a shell-mode ContainerRun argument as today, and its env value raw", async () => {
+      activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+        baseDefinition(
+          {
+            RUN: {
+              kind: "ContainerRun",
+              container_run_image: "alpine:3",
+              container_run_command: ["echo", "{{input.q}}"],
+              container_run_env: { Q: "{{input.q}}" },
+              container_run_shell: true,
+              transitions: [],
+            },
+          },
+          "RUN",
+        ),
+      );
+      activityMocks.executeContainerRunActivity.mockResolvedValue(ok);
+
+      await aegis_workflow({ workflow_id: "wf-1", input: { q: raw } });
+
+      const sent = activityMocks.executeContainerRunActivity.mock.calls[0][0];
+      expect(sent.command).toEqual([
+        "echo",
+        "a&amp;b &lt;c&gt; &quot;d&quot;",
+      ]);
+      expect(sent.env.Q).toBe(raw);
+    });
+
+    it("sends a parallel step's argument and env value unchanged in argv mode, and keeps shell mode as today", async () => {
+      activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+        baseDefinition(
+          {
+            RUN: {
+              kind: "ParallelContainerRun",
+              parallel_container_steps: [
+                {
+                  name: "argv",
+                  image: "alpine:3",
+                  command: ["echo", "{{input.q}}"],
+                  env: { Q: "{{input.q}}" },
+                },
+                {
+                  name: "shell",
+                  image: "alpine:3",
+                  command: ["echo", "{{input.q}}"],
+                  env: { Q: "{{input.q}}" },
+                  shell: true,
+                },
+              ],
+              transitions: [],
+            },
+          },
+          "RUN",
+        ),
+      );
+      activityMocks.executeParallelContainerRunActivity.mockResolvedValue({
+        results: [
+          { name: "argv", ...ok },
+          { name: "shell", ...ok },
+        ],
+        all_succeeded: true,
+        any_succeeded: true,
+      });
+
+      await aegis_workflow({ workflow_id: "wf-1", input: { q: raw } });
+
+      const sent =
+        activityMocks.executeParallelContainerRunActivity.mock.calls[0][0];
+      expect(sent.steps[0].command).toEqual(["echo", raw]);
+      expect(sent.steps[0].env).toEqual({ Q: raw });
+      expect(sent.steps[1].command).toEqual([
+        "echo",
+        "a&amp;b &lt;c&gt; &quot;d&quot;",
+      ]);
+      expect(sent.steps[1].env).toEqual({ Q: raw });
+    });
+  });
+
   describe("a container state's services", () => {
     const withPostgres = () =>
       baseDefinition(

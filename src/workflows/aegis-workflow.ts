@@ -2278,7 +2278,13 @@ async function executeState(
         blackboard,
       );
       const renderedCommand = state.container_run_command
-        .map((arg: string) => renderTemplate(arg, blackboard))
+        .map((arg: string) =>
+          renderCommandElement(
+            arg,
+            blackboard,
+            state.container_run_shell ?? false,
+          ),
+        )
         .filter((arg: string) => arg !== "");
       const renderedName = state.container_run_name
         ? renderTemplate(state.container_run_name, blackboard)
@@ -2290,7 +2296,7 @@ async function executeState(
       const crEnv: Record<string, string> = {};
       if (state.container_run_env) {
         for (const [k, v] of Object.entries(state.container_run_env)) {
-          crEnv[k] = renderTemplate(String(v), blackboard);
+          crEnv[k] = renderTemplateRaw(String(v), blackboard);
         }
       }
 
@@ -2460,7 +2466,7 @@ async function executeState(
         name: step.name ? renderTemplate(step.name, blackboard) : step.name,
         image: renderTemplate(step.image, blackboard),
         command: step.command.map((arg: string) =>
-          renderTemplate(arg, blackboard),
+          renderCommandElement(arg, blackboard, step.shell ?? false),
         ),
         workdir: step.workdir
           ? renderTemplate(step.workdir, blackboard)
@@ -2469,7 +2475,7 @@ async function executeState(
           ? Object.fromEntries(
               Object.entries(step.env).map(([k, v]) => [
                 k,
-                renderTemplate(String(v), blackboard),
+                renderTemplateRaw(String(v), blackboard),
               ]),
             )
           : undefined,
@@ -2892,6 +2898,24 @@ function renderTemplate(tmpl: string, ctx: any): string {
   // causing downstream agents to receive truncated or empty inputs.
   const enrichedCtx = { ...ctx, blackboard: ctx };
   return Handlebars.compile(tmpl)(enrichedCtx);
+}
+
+/**
+ * Render a template whose output never reaches HTML or a shell: a container
+ * env value (an env map entry) or an argv-mode command element (an argv array
+ * entry). Handlebars' default HTML-escaping would turn `&`, `<`, `>`, quotes,
+ * backticks and `=` into entities there, corrupting the value and protecting
+ * nothing (zaru ITEM-1467). Shell-mode command elements (ADR-050 `sh -c`) keep
+ * renderTemplate.
+ */
+function renderTemplateRaw(tmpl: string, ctx: any): string {
+  const enrichedCtx = { ...ctx, blackboard: ctx };
+  return Handlebars.compile(tmpl, { noEscape: true })(enrichedCtx);
+}
+
+/** A container command element: raw in argv mode, as today in shell mode. */
+function renderCommandElement(tmpl: string, ctx: any, shell: boolean): string {
+  return shell ? renderTemplate(tmpl, ctx) : renderTemplateRaw(tmpl, ctx);
 }
 
 /**
