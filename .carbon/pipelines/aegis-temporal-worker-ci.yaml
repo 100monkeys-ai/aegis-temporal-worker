@@ -33,17 +33,17 @@
 #   node  docker/library/node 24-slim  sha256:c86ecead…  (the Dockerfile's, both stages)
 name: aegis-temporal-worker-ci
 
-# push to main is lane.landed and a pull request is lane.updated: the
-# definition is always the trunk's (ADR-0217 D2.3). Every lane runs: no
-# paths_ignore on lane.updated (the zaru-fleet coordinator, 2026-12-22, on
-# zaru ITEM-1089). merge_group is the ordered landing of lanes (ITEM-223):
-# lane.landed runs on what landed. A version tag is cut.taken: ci.yml does
+# push to main is lane.landed. A lane runs this
+# only when asked, once it is ready to land (pipelines.run naming the lane,
+# on: manual), never on each patch (Jeshua, 2026-12-23, zaru ITEM-1341). The
+# definition is always the trunk's (ADR-0217 D2.3). merge_group is the ordered
+# landing of lanes (ITEM-223): lane.landed runs on what landed. A version tag is cut.taken: ci.yml does
 # not run on tags, but npm-publish.yml's verify job runs its lint, build and
 # test on the tag before it publishes, and LINT_AND_BUILD and TEST are those.
 on:
-  lane.updated: {}
   lane.landed: {}
   cut.taken: {}
+  manual: {}
 
 # A trunk run's group is its revision, which no other run shares, so
 # cancel_in_progress cancels only a lane's earlier run (ADR-0217 D3.10).

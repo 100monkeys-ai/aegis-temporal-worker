@@ -16,11 +16,10 @@
 #   node  docker/library/node 24-slim  sha256:c86ecead…  (the Dockerfile's, both stages)
 name: aegis-temporal-worker-security
 
-# push to main is lane.landed, a pull request lane.updated (no filter: every
-# lane runs), and security.yml's weekly cron, Mondays 06:00 UTC, the
-# schedule. security.yml does not run on tags.
+# push to main is lane.landed, and security.yml's weekly cron, Mondays 06:00
+# UTC, the schedule. A lane's patches start nothing (Jeshua, 2026-12-23, zaru
+# ITEM-1341). security.yml does not run on tags.
 on:
-  lane.updated: {}
   lane.landed: {}
   schedule: { cron: '0 6 * * 1' }
 

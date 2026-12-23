@@ -10,8 +10,8 @@
 // - a pipeline's envelope is not exactly `name`, `on`, `concurrency` and
 //   `spec`, its name is not its file's, or its spec is not a Workflow;
 // - a pipeline's triggers are not GitHub's, translated: push to main is
-//   `lane.landed`, a pull request `lane.updated` (no filter: every lane
-//   runs), a version tag `cut.taken` (npm-publish.yml's verify job, which
+//   `lane.landed`, a pull request no trigger (a lane runs ci only when
+//   asked, `manual`), a version tag `cut.taken` (npm-publish.yml's verify job, which
 //   runs lint, build and test on the tag), and security.yml's weekly cron
 //   its `schedule`;
 // - a job of any `.github/workflows/*.yml` has neither its state in a
@@ -61,8 +61,8 @@ const JOBS = {
 };
 
 const TRIGGERS = {
-  [CI]: ["lane.updated: {}", "lane.landed: {}", "cut.taken: {}"],
-  [SECURITY]: ["lane.updated: {}", "lane.landed: {}", "schedule: { cron: '0 6 * * 1' }"],
+  [CI]: ["lane.landed: {}", "cut.taken: {}", "manual: {}"],
+  [SECURITY]: ["lane.landed: {}", "schedule: { cron: '0 6 * * 1' }"],
 };
 
 const pipeline = (name) => `.carbon/pipelines/${name}.yaml`;
