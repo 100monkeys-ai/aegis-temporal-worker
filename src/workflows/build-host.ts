@@ -8,6 +8,41 @@
  */
 import type { Blackboard, WorkflowState } from "../types.js";
 
+/**
+ * The run's build host, once one has taken its builds: the queue only that
+ * host's worker polls. Every image build of a run goes to one host, since a
+ * state that uses two unpushed images runs only where both are.
+ */
+export interface RunBuildHost {
+  task_queue?: string;
+}
+
+/**
+ * How long a build waits for a build host, in seconds: its state's bound less
+ * a tenth, at most a minute, so the state fails with the wait's own sentence
+ * and not with its timeout.
+ */
+export function buildHostWaitSeconds(boundSeconds: number): number {
+  return Math.max(
+    1,
+    Math.floor(boundSeconds - Math.min(60, boundSeconds / 10)),
+  );
+}
+
+/** Whether an activity failed because no worker took it in time. */
+export function wasNeverTaken(error: unknown): boolean {
+  let current = error;
+  for (let depth = 0; depth < 10 && current instanceof Error; depth++) {
+    if (
+      (current as { timeoutType?: unknown }).timeoutType === "SCHEDULE_TO_START"
+    ) {
+      return true;
+    }
+    current = current.cause;
+  }
+  return false;
+}
+
 /** Each unpushed image on the blackboard, with its build host's queue. */
 export function unpushedImageQueues(
   blackboard: Blackboard,

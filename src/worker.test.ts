@@ -7,6 +7,7 @@ const { createWorker, temporal } = vi.hoisted(() => ({
     namespace: "default",
     taskQueue: "aegis-agents",
     nodeId: undefined as string | undefined,
+    imageBuildsTenant: undefined as string | undefined,
   },
 }));
 
@@ -38,6 +39,7 @@ vi.mock("./platform/client.js", () => ({
 
 vi.mock("./activities/index.js", () => ({
   runImageBuildActivity: vi.fn(),
+  chooseBuildHostActivity: vi.fn(),
 }));
 
 vi.mock("./observability/metrics.js", () => ({
@@ -72,6 +74,7 @@ describe("startWorker", () => {
 
   afterEach(() => {
     temporal.nodeId = undefined;
+    temporal.imageBuildsTenant = undefined;
     advertiseNodeTaskQueue(undefined);
   });
 
@@ -93,6 +96,46 @@ describe("startWorker", () => {
     for (const result of createWorker.mock.results) {
       expect((await result.value).run).toHaveBeenCalledTimes(1);
     }
+  });
+
+  // Zaru ITEM-1681: only a build host takes a run's image builds.
+  it("beside a build host, also polls its tenant's image-build queue, to answer which host takes a run's builds", async () => {
+    temporal.nodeId = "11111111-2222-4333-8444-555555555555";
+    temporal.imageBuildsTenant = "t-1";
+
+    await startWorker();
+
+    expect(started().map((options) => options.taskQueue)).toEqual([
+      "aegis-agents",
+      "aegis-agents@11111111-2222-4333-8444-555555555555",
+      "aegis-agents@image-builds@t-1",
+    ]);
+    const builds = started()[2];
+    expect(builds).not.toHaveProperty("workflowsPath");
+    expect(Object.keys(builds.activities as object)).toEqual([
+      "chooseBuildHostActivity",
+    ]);
+    for (const result of createWorker.mock.results) {
+      expect((await result.value).run).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("polls no image-build queue when the tenant is blank, as an unset variable renders", async () => {
+    temporal.nodeId = "11111111-2222-4333-8444-555555555555";
+    temporal.imageBuildsTenant = "";
+
+    await startWorker();
+
+    expect(started()).toHaveLength(2);
+  });
+
+  it("does not start as a build host whose node is not named", async () => {
+    temporal.imageBuildsTenant = "t-1";
+
+    await expect(startWorker()).rejects.toThrow(
+      "AEGIS_IMAGE_BUILDS_TENANT is set without AEGIS_NODE_ID",
+    );
+    expect(createWorker).not.toHaveBeenCalled();
   });
 
   it("polls the run's queue alone, and advertises none, when its node is not named", async () => {

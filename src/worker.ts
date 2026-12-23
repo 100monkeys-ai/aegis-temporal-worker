@@ -10,7 +10,11 @@ import * as activitiesModule from "./activities/index.js";
 import { instrumentActivity } from "./observability/metrics.js";
 import { platformConfigFromEnv } from "./platform/config.js";
 import { startPlatform } from "./platform/client.js";
-import { advertiseNodeTaskQueue, nodeTaskQueue } from "./placement.js";
+import {
+  advertiseNodeTaskQueue,
+  imageBuildTaskQueue,
+  nodeTaskQueue,
+} from "./placement.js";
 
 /**
  * Wrap every exported activity function with Prometheus instrumentation.
@@ -42,6 +46,13 @@ export async function startWorker(): Promise<void> {
   logger.info("Initializing Temporal worker...");
 
   try {
+    const buildsTenant = config.temporal.imageBuildsTenant?.trim();
+    if (buildsTenant && !config.temporal.nodeId?.trim()) {
+      throw new Error(
+        "AEGIS_IMAGE_BUILDS_TENANT is set without AEGIS_NODE_ID: a build host's worker needs its node's id, which names the queue a run's image builds are sent to",
+      );
+    }
+
     // The platform certificate first: a worker that cannot publish a run's
     // events to the orchestrator takes no task (AEGIS ADR-170, ADR-171).
     const platform = platformConfigFromEnv();
@@ -110,10 +121,30 @@ export async function startWorker(): Promise<void> {
       logger.info({ taskQueue: nodeQueue }, "Node task queue worker created");
     }
 
+    // Beside a build host, it also answers which host takes a run's image
+    // builds, on the queue only its tenant's build hosts poll.
+    const buildsWorker = buildsTenant
+      ? await Worker.create({
+          connection,
+          namespace: config.temporal.namespace,
+          taskQueue: imageBuildTaskQueue(
+            config.temporal.taskQueue,
+            buildsTenant,
+          ),
+          activities: {
+            chooseBuildHostActivity: activities.chooseBuildHostActivity,
+          },
+        })
+      : undefined;
+    if (buildsWorker) {
+      logger.info({ tenant: buildsTenant }, "Image build queue worker created");
+    }
+
     // Start worker
     await Promise.all([
       worker.run(),
       ...(nodeWorker ? [nodeWorker.run()] : []),
+      ...(buildsWorker ? [buildsWorker.run()] : []),
     ]);
 
     logger.info("Temporal worker is running");

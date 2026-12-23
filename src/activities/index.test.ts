@@ -1913,6 +1913,26 @@ describe("runImageBuildActivity", () => {
     });
   });
 
+  // Zaru ITEM-1681: the build host that takes the question answers its own
+  // queue, which the run's builds are then sent to.
+  describe("chooseBuildHostActivity", () => {
+    afterEach(() => advertiseNodeTaskQueue(undefined));
+
+    it("answers the queue of this worker's own node", async () => {
+      advertiseNodeTaskQueue("aegis-agents@node-2");
+
+      const answer = await activitiesModule.chooseBuildHostActivity();
+
+      expect(answer).toEqual({ task_queue: "aegis-agents@node-2" });
+    });
+
+    it("fails on a worker that polls no queue of its node's", async () => {
+      await expect(activitiesModule.chooseBuildHostActivity()).rejects.toThrow(
+        "AEGIS_NODE_ID",
+      );
+    });
+  });
+
   // AEGIS ADR-174 D6: the run's later states that use an unpushed image are
   // sent to the queue of the worker beside its build host.
   describe("with a queue of its node's own polled", () => {

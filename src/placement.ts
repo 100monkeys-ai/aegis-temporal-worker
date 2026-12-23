@@ -16,6 +16,16 @@ export function nodeTaskQueue(
   return id ? `${queue}@${id}` : undefined;
 }
 
+/**
+ * `<queue>@image-builds@<tenant>`: the queue only the workers beside the build
+ * hosts of `tenant` poll (each host's `spec.image_builds`, AEGIS ADR-174 D2).
+ * A run asks there which host takes its image builds, so none is ever sent to
+ * a node that would refuse it.
+ */
+export function imageBuildTaskQueue(queue: string, tenant: string): string {
+  return `${queue}@image-builds@${tenant}`;
+}
+
 let advertised: string | undefined;
 
 /** Records the node queue this process's worker polls, once it polls it. */

@@ -17,6 +17,10 @@ const configSchema = z.object({
     // polls `<taskQueue>@<nodeId>`, the queue of its node's own (AEGIS ADR-174
     // D6). Unset or empty, it polls the run's queue alone.
     nodeId: z.string().optional(),
+    // The tenant this worker's node builds images for (its core's
+    // spec.image_builds.tenant): it also answers which build host takes a
+    // run's image builds. Unset or empty, its node is no build host.
+    imageBuildsTenant: z.string().optional(),
   }),
   database: z.object({
     url: z.string(),
@@ -104,6 +108,7 @@ function loadConfig(): Config {
       namespace: process.env.TEMPORAL_NAMESPACE,
       taskQueue: process.env.TEMPORAL_TASK_QUEUE,
       nodeId: process.env.AEGIS_NODE_ID,
+      imageBuildsTenant: process.env.AEGIS_IMAGE_BUILDS_TENANT,
     },
     database: {
       url: process.env.DATABASE_URL,

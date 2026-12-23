@@ -21,6 +21,7 @@ const { activityMocks, terminalActivityMocks, executeAgentRpcMock } =
         runRepositoryActionActivity: vi.fn(),
         runImageGenerateActivity: vi.fn(),
         runImageBuildActivity: vi.fn(),
+        chooseBuildHostActivity: vi.fn(),
         createEphemeralWorkspaceActivity: vi.fn(),
         destroyWorkspaceVolumeActivity: vi.fn(),
         // A gated host action's approval wait: polling only, so retried.
@@ -123,7 +124,10 @@ vi.mock("@temporalio/workflow", () => ({
       groupMocks.externalSignal(id, signal, ...args),
   })),
   condition: vi.fn(async (predicate: () => boolean) => predicate()),
-  workflowInfo: vi.fn(() => ({ workflowId: "exec-123" })),
+  workflowInfo: vi.fn(() => ({
+    workflowId: "exec-123",
+    taskQueue: "aegis-agents",
+  })),
   sleep: sleepMock,
   CancellationScope: class {
     run<T>(fn: () => Promise<T>): Promise<T> {
@@ -6754,6 +6758,9 @@ describe("an ImageBuild state builds its image through RunImageBuild", () => {
     }
     vi.mocked(proxyActivities).mockClear();
     activityMocks.publishEventActivity.mockResolvedValue(undefined);
+    activityMocks.chooseBuildHostActivity.mockResolvedValue({
+      task_queue: "aegis-agents@node-1",
+    });
   });
 
   const digest = `sha256:${"a".repeat(64)}`;
@@ -6842,6 +6849,7 @@ describe("an ImageBuild state builds its image through RunImageBuild", () => {
     expect(proxyActivities).toHaveBeenCalledWith({
       startToCloseTimeout: "960 seconds",
       retry: { maximumAttempts: 3 },
+      taskQueue: "aegis-agents@node-1",
     });
     expect(result.status).toBe("completed");
     expect(result.final_state).toBe("USE");
@@ -6902,6 +6910,7 @@ describe("an ImageBuild state builds its image through RunImageBuild", () => {
     expect(proxyActivities).toHaveBeenCalledWith({
       startToCloseTimeout: "3660 seconds",
       retry: { maximumAttempts: 3 },
+      taskQueue: "aegis-agents@node-1",
     });
   });
 
@@ -7004,6 +7013,9 @@ describe("an unpushed image's later states run on its build host", () => {
       services: [],
     });
     activityMocks.stopStateServicesActivity.mockResolvedValue({ removed: 1 });
+    activityMocks.chooseBuildHostActivity.mockResolvedValue({
+      task_queue: queueOf("node-1"),
+    });
     activityMocks.executeContainerRunActivity.mockResolvedValue({
       exit_code: 0,
       stdout: "",
@@ -7124,12 +7136,163 @@ describe("an unpushed image's later states run on its build host", () => {
 
     expect(result.status).toBe("completed");
     expect(queuesOf("runImageBuildActivity")).toEqual([
-      undefined,
+      queueOf("node-1"),
       queueOf("node-1"),
     ]);
     expect(queuesOf("executeContainerRunActivity")).toEqual([
       queueOf("node-1"),
     ]);
+  });
+
+  // Zaru ITEM-1681: every member's worker polls the run's queue, and one
+  // that is no build host refuses the build, so a run's first build asks the
+  // queue only the build hosts of its tenant poll.
+  it("asks the build hosts of the run's tenant which takes its builds, once, and sends every build there", async () => {
+    activityMocks.chooseBuildHostActivity.mockResolvedValue({
+      task_queue: queueOf("node-3"),
+    });
+    activityMocks.runImageBuildActivity
+      .mockResolvedValueOnce(
+        built(local("a"), "node-3", { task_queue: queueOf("node-3") }),
+      )
+      .mockResolvedValueOnce(
+        built(local("b"), "node-3", { task_queue: queueOf("node-3") }),
+      );
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          APP_IMAGE: build("PGBOUNCER_IMAGE"),
+          PGBOUNCER_IMAGE: build("TEST"),
+          TEST: test(
+            "{{{APP_IMAGE.output.image}}}",
+            "{{{PGBOUNCER_IMAGE.output.image}}}",
+          ),
+        },
+        "APP_IMAGE",
+      ),
+    );
+
+    const result = await aegis_workflow({
+      workflow_id: "wf-1",
+      input: {},
+      tenant_id: "t-1",
+    });
+
+    expect(result.status).toBe("completed");
+    expect(activityMocks.chooseBuildHostActivity).toHaveBeenCalledTimes(1);
+    expect(
+      activityProxyReads.find(
+        (read) => read.activity === "chooseBuildHostActivity",
+      )?.options,
+    ).toEqual({
+      taskQueue: "aegis-agents@image-builds@t-1",
+      scheduleToStartTimeout: "3540 seconds",
+      startToCloseTimeout: "1 minute",
+      retry: { maximumAttempts: 3 },
+    });
+    expect(queuesOf("runImageBuildActivity")).toEqual([
+      queueOf("node-3"),
+      queueOf("node-3"),
+    ]);
+    expect(queuesOf("executeContainerRunActivity")).toEqual([
+      queueOf("node-3"),
+    ]);
+  });
+
+  it("sends builds that start together to one host, though two answer", async () => {
+    activityMocks.chooseBuildHostActivity
+      .mockResolvedValueOnce({ task_queue: queueOf("node-1") })
+      .mockResolvedValueOnce({ task_queue: queueOf("node-2") });
+    activityMocks.runImageBuildActivity.mockImplementation(
+      async ({ state_name }: { state_name: string }) =>
+        built(local(state_name === "APP_IMAGE" ? "a" : "b"), "node-1", {
+          task_queue: queueOf("node-1"),
+        }),
+    );
+    const start = {
+      kind: "ContainerRun" as const,
+      container_run_name: "start",
+      container_run_image: "alpine:3",
+      container_run_command: ["true"],
+      transitions: [],
+    };
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          START: start,
+          APP_IMAGE: {
+            ...build("TEST"),
+            needs: ["START"],
+            transitions: [],
+          },
+          PGBOUNCER_IMAGE: {
+            ...build("TEST"),
+            needs: ["START"],
+            transitions: [],
+          },
+          TEST: {
+            ...test(
+              "{{{APP_IMAGE.output.image}}}",
+              "{{{PGBOUNCER_IMAGE.output.image}}}",
+            ),
+            needs: ["APP_IMAGE", "PGBOUNCER_IMAGE"],
+          },
+        },
+        "START",
+      ),
+    );
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("completed");
+    expect(queuesOf("runImageBuildActivity")).toEqual([
+      queueOf("node-1"),
+      queueOf("node-1"),
+    ]);
+  });
+
+  it("fails a build no build host of its tenant takes in time, naming the tenant and the wait", async () => {
+    activityMocks.chooseBuildHostActivity.mockRejectedValue(
+      Object.assign(new Error("Activity task timed out"), {
+        cause: Object.assign(new Error("activity ScheduleToStart timeout"), {
+          timeoutType: "SCHEDULE_TO_START",
+        }),
+      }),
+    );
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          APP_IMAGE: {
+            ...build("TEST"),
+            timeout: "300s",
+            transitions: [
+              { condition: "on_success" as const, target: "TEST" },
+              { condition: "on_failure" as const, target: "BROKEN" },
+            ],
+          },
+          TEST: test("{{{APP_IMAGE.output.image}}}", "postgres:17"),
+          BROKEN: {
+            kind: "Action" as const,
+            action: "update_blackboard",
+            args: { why: "{{{APP_IMAGE.output.sentence}}}" },
+            transitions: [],
+          },
+        },
+        "APP_IMAGE",
+      ),
+    );
+
+    const result = await aegis_workflow({
+      workflow_id: "wf-1",
+      input: {},
+      tenant_id: "t-1",
+    });
+
+    expect(activityMocks.runImageBuildActivity).not.toHaveBeenCalled();
+    expect(result.final_state).toBe("BROKEN");
+    expect(result.blackboard?.why).toBe(
+      "image build: no build host of tenant t-1 took the build within 270 s",
+    );
   });
 
   it("keeps the run's own queue for a state that uses a pushed image", async () => {

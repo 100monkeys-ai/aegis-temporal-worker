@@ -42,6 +42,22 @@ describe("config", () => {
     }
   });
 
+  it("reads the tenant its node builds images for from AEGIS_IMAGE_BUILDS_TENANT", async () => {
+    vi.resetModules();
+
+    process.env.DATABASE_URL =
+      "postgresql://temporal:temporal@localhost:5432/aegis";
+    process.env.AEGIS_IMAGE_BUILDS_TENANT = "t-1";
+
+    try {
+      const { config } = await import("./config.js");
+
+      expect(config.temporal.imageBuildsTenant).toBe("t-1");
+    } finally {
+      delete process.env.AEGIS_IMAGE_BUILDS_TENANT;
+    }
+  });
+
   it("starts without a Keycloak service account when none of its variables is set", async () => {
     vi.resetModules();
 

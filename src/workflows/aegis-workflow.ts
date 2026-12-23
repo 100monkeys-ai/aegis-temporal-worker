@@ -34,9 +34,13 @@ import { RunGroups } from "./concurrency-group.js";
 import { customTransitionTemplate } from "./custom-expression.js";
 import {
   buildHostQueue,
+  buildHostWaitSeconds,
   stateImageTexts,
   unpushedImageQueues,
+  wasNeverTaken,
 } from "./build-host.js";
+import type { RunBuildHost } from "./build-host.js";
+import { imageBuildTaskQueue } from "../placement.js";
 
 /** A step's cache, its keys rendered against the blackboard (AEGIS ADR-050,
  *  Update of 2026-12-21, E7 item 1). */
@@ -291,17 +295,50 @@ const CONTAINER_RUN_MARGIN_SECONDS = 60;
  * the state's bound, which the build is also sent and stops at, plus a
  * margin. It retries only a transport error, since every outcome of a build
  * is answered, not thrown; a build sent again builds from the host's cache.
- * With `taskQueue`, it runs on the build host whose unpushed image a build
- * argument names (AEGIS ADR-174 D6).
+ * It runs on `taskQueue`, the run's build host's own (AEGIS ADR-174 D6).
  */
-function imageBuildActivity(boundSeconds: number, taskQueue?: string) {
+function imageBuildActivity(boundSeconds: number, taskQueue: string) {
   return proxyActivities<typeof activities>({
     startToCloseTimeout: `${boundSeconds + IMAGE_BUILD_MARGIN_SECONDS} seconds`,
     retry: {
       maximumAttempts: 3,
     },
-    ...(taskQueue ? { taskQueue } : {}),
+    taskQueue,
   }).runImageBuildActivity;
+}
+
+/**
+ * The queue of the run's build host. The run's first build asks for one on
+ * the queue only the build hosts of its tenant poll, and waits there until one
+ * takes it or the state's bound is near; a member that is no build host is
+ * never sent a build it would refuse. Builds that ask together all take the
+ * host that answered first.
+ */
+async function runBuildHostQueue(
+  buildHost: RunBuildHost,
+  tenantId: string,
+  boundSeconds: number,
+): Promise<string> {
+  if (buildHost.task_queue) return buildHost.task_queue;
+  const wait = buildHostWaitSeconds(boundSeconds);
+  const answer = await proxyActivities<typeof activities>({
+    taskQueue: imageBuildTaskQueue(workflowInfo().taskQueue, tenantId),
+    scheduleToStartTimeout: `${wait} seconds`,
+    startToCloseTimeout: "1 minute",
+    retry: { maximumAttempts: 3 },
+  })
+    .chooseBuildHostActivity()
+    .catch((error: unknown) => {
+      if (wasNeverTaken(error)) return undefined;
+      throw error;
+    });
+  if (!answer) {
+    throw new Error(
+      `no build host of tenant ${tenantId} took the build within ${wait} s`,
+    );
+  }
+  buildHost.task_queue ??= answer.task_queue;
+  return buildHost.task_queue;
 }
 
 /** The time an image build's activity is given beyond its state's bound. */
@@ -872,7 +909,9 @@ async function runImageGenerateStep(
  * and the facts of the build are the state's output, so a later state reads
  * `<STATE>.output.image`. Any other outcome, and a transport error once the
  * activity's attempts are spent, fails the state with the sentence, so its
- * on_failure transition takes it: the build has no retry of its own.
+ * on_failure transition takes it: the build has no retry of its own. It runs
+ * on `taskQueue`, the host of an unpushed image it uses, or else on the run's
+ * build host.
  */
 async function runImageBuildStep(
   state: WorkflowState,
@@ -880,6 +919,7 @@ async function runImageBuildStep(
   executionId: string,
   blackboard: Blackboard,
   bound: StateBound,
+  buildHost: RunBuildHost,
   taskQueue?: string,
 ): Promise<any> {
   const build = state.image_build;
@@ -916,7 +956,10 @@ async function runImageBuildStep(
 
   let answer: ImageBuildAnswer;
   try {
-    answer = await imageBuildActivity(bound.seconds, taskQueue)(params);
+    const queue =
+      taskQueue ??
+      (await runBuildHostQueue(buildHost, tenantId ?? "", bound.seconds));
+    answer = await imageBuildActivity(bound.seconds, queue)(params);
   } catch (error) {
     const sentence = `image build: ${failureWithCauses(error)}`;
     return {
@@ -1418,6 +1461,8 @@ async function runAegisWorkflow(
     100,
   );
   const stateVisitCounts: Record<string, number> = {};
+  // The one host every image build of the run goes to (AEGIS ADR-174 D6).
+  const buildHost: RunBuildHost = {};
 
   // `needs` (AEGIS ADR-015, Update of 2026-12-19): the initial state's path
   // is one branch, and each state that names `needs` starts a branch of its
@@ -1584,6 +1629,7 @@ async function runAegisWorkflow(
                     bound,
                     security_context_name,
                     taskQueue,
+                    buildHost,
                   ),
                 taskQueue,
               ),
@@ -1813,6 +1859,7 @@ async function executeState(
   bound: StateBound,
   securityContextName?: string,
   taskQueue?: string,
+  buildHost: RunBuildHost = {},
 ): Promise<any> {
   switch (state.kind) {
     case "Agent":
@@ -2673,6 +2720,7 @@ async function executeState(
         executionId,
         blackboard,
         bound,
+        buildHost,
         taskQueue,
       );
 

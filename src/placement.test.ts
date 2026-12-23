@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   advertiseNodeTaskQueue,
   advertisedNodeTaskQueue,
+  imageBuildTaskQueue,
   nodeTaskQueue,
 } from "./placement.js";
 
@@ -20,6 +21,14 @@ describe("nodeTaskQueue", () => {
       expect(nodeTaskQueue("aegis-agents", node)).toBeUndefined();
     },
   );
+});
+
+describe("imageBuildTaskQueue", () => {
+  it("is the run's queue for the image builds of one tenant", () => {
+    expect(imageBuildTaskQueue("aegis-agents", "t-1")).toBe(
+      "aegis-agents@image-builds@t-1",
+    );
+  });
 });
 
 describe("the advertised node queue", () => {

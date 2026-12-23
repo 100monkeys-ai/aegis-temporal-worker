@@ -1544,6 +1544,25 @@ export {
   fireScheduleActivity,
 };
 
+/**
+ * Answer the queue of this worker's own node, to which a run's image builds
+ * are then sent (AEGIS ADR-174 D6). Only the workers beside the build hosts of
+ * the run's tenant poll the queue this is asked on, so the first to take it is
+ * the run's build host.
+ */
+export async function chooseBuildHostActivity(): Promise<{
+  task_queue: string;
+}> {
+  const task_queue = advertisedNodeTaskQueue();
+  if (!task_queue) {
+    throw ApplicationFailure.nonRetryable(
+      "this worker polls no queue of its node's own (AEGIS_NODE_ID), so its node takes no image build",
+      "NoNodeQueue",
+    );
+  }
+  return { task_queue };
+}
+
 /** An image build's outcome by the short name the workflow reads. */
 const IMAGE_BUILD_OUTCOMES: Record<string, ImageBuildAnswer["outcome"]> = {
   IMAGE_BUILD_OUTCOME_BUILT: "built",
