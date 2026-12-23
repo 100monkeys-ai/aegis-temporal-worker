@@ -1100,6 +1100,77 @@ async function runHostActionStep(
 }
 
 /**
+ * The action by which a run enters the deploy environment its state names; the
+ * orchestrator reads which one from the run's own manifest.
+ */
+const ENVIRONMENT_ENTER = "environment_enter";
+
+/**
+ * Enters the deploy environment a state names (Carbon Forge ADR-0217 D3.9)
+ * before the state starts. The orchestrator answers each call at once with
+ * where the run stands: in, waiting for a reviewer, waiting for a time, or
+ * refused. Each wait is the workflow's own, and the run asks again after it.
+ * Answers nothing once the run is in, else the failed state's output, so its
+ * on_failure transition takes it. The orchestrator refuses the state's steps
+ * itself until the run is in.
+ */
+async function enterEnvironment(
+  stateName: string,
+  executionId: string,
+  blackboard: Blackboard,
+): Promise<any> {
+  const tenantId = (blackboard.tenant_id as string | undefined) || undefined;
+  const scope = {
+    workflow_execution_id: executionId,
+    ...(tenantId ? { tenant_id: tenantId } : {}),
+  };
+  const failed = (error: string) => ({
+    status: "failed",
+    exit_code: 1,
+    error,
+    output: { sentence: error },
+  });
+  // Asking again changes nothing, so a lost call is retried.
+  const { runHostActionActivity } = proxyActivities<typeof activities>({
+    startToCloseTimeout: "2 minutes",
+    heartbeatTimeout: HOST_ACTION_HEARTBEAT_TIMEOUT,
+    retry: { maximumAttempts: 10 },
+  });
+  try {
+    for (;;) {
+      const answer = await runHostActionActivity({
+        ...scope,
+        action: ENVIRONMENT_ENTER,
+        args: {},
+        state_name: stateName,
+      });
+      if (answer.ok) return undefined;
+      const result = hostActionResult(answer.result_json);
+      const approvalId = resultField(
+        resultField(result, "approval_pending"),
+        "approval_id",
+      );
+      const waitSeconds = resultField(result, "wait_seconds");
+      if (typeof approvalId === "string" && approvalId !== "") {
+        await hostActionApprovalActivity()({
+          ...scope,
+          approval_id: approvalId,
+        });
+      } else if (typeof waitSeconds === "number") {
+        await sleep(Math.max(1, waitSeconds) * 1_000);
+      } else {
+        return failed(
+          answer.sentence ??
+            `state ${stateName} was not let into its environment`,
+        );
+      }
+    }
+  } catch (error) {
+    return failed(hostActionFailure(ENVIRONMENT_ENTER, error));
+  }
+}
+
+/**
  * Whether a ContainerRun volume entry names the run's repository (`repository`
  * or `repository:<label>`). The orchestrator mounts it; the worker passes the
  * name through as written.
@@ -1592,6 +1663,15 @@ async function runAegisWorkflow(
 
       try {
         const enterAndRun = async () => {
+          // A state's deploy environment is entered before anything of the
+          // state's is held or started, and outside its timeout.
+          const refused = state.environment
+            ? await enterEnvironment(stateName, executionId, blackboard)
+            : undefined;
+          if (refused) {
+            await emit("WorkflowStateEntered", { state_name: stateName });
+            return refused;
+          }
           // A state's own concurrency group is held only while it runs (E4 item 1).
           if (
             state.concurrency &&

@@ -5,6 +5,9 @@ const { activityMocks, terminalActivityMocks, executeAgentRpcMock } =
   vi.hoisted(() => {
     // A panel's activity has one attempt; it is the same mock either way.
     const executeParallelAgentsActivity = vi.fn();
+    // A host action has one attempt; entering a deploy environment, which
+    // asks through the same activity, is retried.
+    const runHostActionActivity = vi.fn();
     return {
       activityMocks: {
         executeAgentActivity: vi.fn(),
@@ -26,11 +29,12 @@ const { activityMocks, terminalActivityMocks, executeAgentRpcMock } =
         destroyWorkspaceVolumeActivity: vi.fn(),
         // A gated host action's approval wait: polling only, so retried.
         awaitHostActionApprovalActivity: vi.fn(),
+        runHostActionActivity,
       },
       terminalActivityMocks: {
         executeAgentActivity: vi.fn(),
         executeParallelAgentsActivity,
-        runHostActionActivity: vi.fn(),
+        runHostActionActivity,
       },
       executeAgentRpcMock: vi.fn(),
     };
@@ -5998,6 +6002,147 @@ describe("an Action state runs the workflow's own operation", () => {
       status: "success",
       exit_code: 0,
       output: { result: { name: "temporal-worker-pod", failed_hosts: 0 } },
+    });
+  });
+
+  // Carbon Forge ADR-0217 D3.9: a state that names a deploy environment
+  // starts once its run has entered it.
+  describe("a state in a deploy environment", () => {
+    const REVIEW = "6392b8fc-e7e8-43e8-acb7-f11f60659cf0";
+    const entered = {
+      result_json: JSON.stringify({ environment: "production" }),
+      ok: true,
+    };
+    const awaitingReview = {
+      result_json: JSON.stringify({
+        approval_pending: {
+          approval_id: REVIEW,
+          tool: "aegis.environment.enter",
+        },
+      }),
+      ok: false,
+      sentence: "aegis.environment.enter waits",
+    };
+    const waiting = (seconds: number) => ({
+      result_json: JSON.stringify({ wait_seconds: seconds }),
+      ok: false,
+    });
+
+    function deployDefinition(environment?: string) {
+      return baseDefinition(
+        {
+          DEPLOY: {
+            kind: "ContainerRun",
+            name: "deploy",
+            image: "alpine:3.20",
+            command: ["true"],
+            ...(environment ? { environment } : {}),
+            transitions: [
+              { condition: "on_success", target: "COMPLETE" },
+              { condition: "on_failure", target: "REFUSED" },
+            ],
+          },
+          COMPLETE: {
+            kind: "Action",
+            action: "update_blackboard",
+            args: { outcome: "deployed" },
+            transitions: [],
+          },
+          REFUSED: {
+            kind: "Action",
+            action: "update_blackboard",
+            args: { outcome: "{{{DEPLOY.output.sentence}}}" },
+            transitions: [],
+          },
+        },
+        "DEPLOY",
+      );
+    }
+
+    const run = () =>
+      aegis_workflow({ workflow_id: "wf-1", input: {}, tenant_id: "tenant-a" });
+
+    beforeEach(() => {
+      sleepMock.mockClear();
+      activityMocks.executeContainerRunActivity.mockResolvedValue({
+        exit_code: 0,
+        stdout: "",
+        stderr: "",
+        duration_ms: 1,
+        attempts: 1,
+      });
+    });
+
+    it("waits for its review and then its timer, asking again after each, and only then runs", async () => {
+      activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+        deployDefinition("production"),
+      );
+      activityMocks.awaitHostActionApprovalActivity.mockResolvedValue(entered);
+      activityMocks.runHostActionActivity
+        .mockResolvedValueOnce(waiting(5))
+        .mockResolvedValueOnce(awaitingReview)
+        .mockResolvedValueOnce(waiting(600))
+        .mockImplementationOnce(async () => {
+          expect(
+            activityMocks.executeContainerRunActivity,
+          ).not.toHaveBeenCalled();
+          return entered;
+        });
+
+      const result = await run();
+
+      expect(result.final_state).toBe("COMPLETE");
+      expect(activityMocks.runHostActionActivity).toHaveBeenCalledTimes(4);
+      for (const call of activityMocks.runHostActionActivity.mock.calls) {
+        expect(call[0]).toEqual({
+          workflow_execution_id: "exec-123",
+          action: "environment_enter",
+          args: {},
+          state_name: "DEPLOY",
+          tenant_id: "tenant-a",
+        });
+      }
+      expect(
+        activityMocks.awaitHostActionApprovalActivity,
+      ).toHaveBeenCalledWith({
+        workflow_execution_id: "exec-123",
+        approval_id: REVIEW,
+        tenant_id: "tenant-a",
+      });
+      expect(sleepMock.mock.calls).toEqual([[5_000], [600_000]]);
+      expect(activityMocks.executeContainerRunActivity).toHaveBeenCalledTimes(
+        1,
+      );
+    });
+
+    it("runs nothing when it is refused, and on_failure takes the sentence", async () => {
+      activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+        deployDefinition("production"),
+      );
+      activityMocks.runHostActionActivity.mockResolvedValue({
+        result_json: "null",
+        ok: false,
+        sentence: 'This workspace has no active environment "production".',
+      });
+
+      const result = await run();
+
+      expect(result.final_state).toBe("REFUSED");
+      expect(String(result.blackboard?.outcome)).toContain(
+        "no active environment",
+      );
+      expect(activityMocks.executeContainerRunActivity).not.toHaveBeenCalled();
+    });
+
+    it("asks nothing for a state that names none", async () => {
+      activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+        deployDefinition(),
+      );
+
+      const result = await run();
+
+      expect(result.final_state).toBe("COMPLETE");
+      expect(activityMocks.runHostActionActivity).not.toHaveBeenCalled();
     });
   });
 

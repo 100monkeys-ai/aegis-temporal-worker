@@ -318,6 +318,9 @@ export interface WorkflowState {
   cache?: StepCache;
   /** A ContainerRun state's run artifacts (AEGIS ADR-050 E8). */
   artifacts?: StepArtifacts;
+  /** The deploy environment the state's run enters before it starts (Carbon
+   *  Forge ADR-0217 D3.9). */
+  environment?: string;
 
   // Agent-specific fields
   agent?: string;
