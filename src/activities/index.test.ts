@@ -489,6 +489,63 @@ describe("Temporal activities", () => {
   });
 });
 
+// zaru ITEM-1681: a step the orchestrator refuses before any container (its
+// run network full until near the state's timeout, among others) answers its
+// sentence with FAILED_PRECONDITION; asked again, it would wait again and the
+// state would fail with its own timeout instead of that sentence.
+describe("executeContainerRunActivity", () => {
+  beforeEach(() => {
+    executeContainerRunMock.mockReset();
+  });
+
+  const step = {
+    execution_id: "wf-exec-8",
+    state_name: "TEST",
+    name: "test",
+    image: "rust:1",
+    command: ["cargo", "test"],
+  } as Parameters<typeof activitiesModule.executeContainerRunActivity>[0];
+
+  const grpcError = (code: number, details: string) =>
+    Object.assign(new Error(`${code}: ${details}`), { code, details });
+
+  it.each([
+    [
+      9,
+      "all 9 container addresses of run network aegis-run-1 on this node are taken by the run's other steps, and none came free within 3540s",
+    ],
+    [3, "the step's network: a rule names no host"],
+  ])(
+    "answers a refusal (code %i) once, with the orchestrator's sentence",
+    async (code, sentence) => {
+      executeContainerRunMock.mockRejectedValue(grpcError(code, sentence));
+
+      const failure = await activitiesModule
+        .executeContainerRunActivity(step)
+        .then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+
+      expect(failure).toBeInstanceOf(ApplicationFailure);
+      expect(failure).toMatchObject({
+        nonRetryable: true,
+        type: "ContainerStepRefused",
+        message: sentence,
+      });
+    },
+  );
+
+  it("leaves a transport error to the activity's retries", async () => {
+    const unavailable = grpcError(14, "connection refused");
+    executeContainerRunMock.mockRejectedValue(unavailable);
+
+    await expect(
+      activitiesModule.executeContainerRunActivity(step),
+    ).rejects.toBe(unavailable);
+  });
+});
+
 describe("ParallelAgents consensus without judges_for_parallel", () => {
   const AGENT_A = "123e4567-e89b-12d3-a456-426614174001";
   const AGENT_B = "123e4567-e89b-12d3-a456-426614174002";

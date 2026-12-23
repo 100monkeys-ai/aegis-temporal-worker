@@ -1318,11 +1318,26 @@ export async function destroyWorkspaceVolumeActivity(params: {
 }
 
 /**
+ * What an activity throws for a failed gRPC call: FAILED_PRECONDITION and
+ * INVALID_ARGUMENT are the orchestrator's answers, not transport errors, so
+ * they fail the activity once, as `type`, with the orchestrator's sentence.
+ * Any other error is thrown as it came, for the activity's retries.
+ */
+function refusalOf(error: unknown, type: string): unknown {
+  const { code, details } = error as { code?: number; details?: string };
+  return code === 9 || code === 3
+    ? ApplicationFailure.nonRetryable(details ?? String(error), type)
+    : error;
+}
+
+/**
  * Execute a single deterministic container step without an LLM loop (ADR-050)
  *
  * Maps to the gRPC ExecuteContainerRun RPC on the Rust AegisRuntime service.
  * Retry logic is handled inside the Rust use case (RunContainerStepUseCase);
  * max_attempts controls how many times the orchestrator retries before surfacing failure.
+ * A step refused before any container fails with the orchestrator's sentence
+ * and is not asked again.
  */
 export async function executeContainerRunActivity(
   params: ExecuteContainerRunRequest,
@@ -1348,7 +1363,7 @@ export async function executeContainerRunActivity(
       { error, state_name: params.state_name },
       "Container run activity failed",
     );
-    throw error;
+    throw refusalOf(error, "ContainerStepRefused");
   }
 }
 
@@ -1492,15 +1507,7 @@ export async function startStateServicesActivity(
   try {
     return await aegisRuntimeClient.startStateServices(params);
   } catch (error) {
-    const grpcError = error as { code?: number; details?: string };
-    // FAILED_PRECONDITION and INVALID_ARGUMENT are answers, not transport errors.
-    if (grpcError.code === 9 || grpcError.code === 3) {
-      throw ApplicationFailure.nonRetryable(
-        grpcError.details ?? String(error),
-        "StateServicesNotStarted",
-      );
-    }
-    throw error;
+    throw refusalOf(error, "StateServicesNotStarted");
   }
 }
 
