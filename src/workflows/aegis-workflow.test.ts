@@ -142,6 +142,9 @@ vi.mock("@temporalio/workflow", () => ({
     taskQueue: "aegis-agents",
   })),
   sleep: sleepMock,
+  isCancellation: vi.fn(
+    (error: unknown) => (error as Error)?.name === "CancelledFailure",
+  ),
   CancellationScope: class {
     run<T>(fn: () => Promise<T>): Promise<T> {
       return fn();
@@ -8009,6 +8012,52 @@ describe("the ephemeral workspace of a cancelled run is destroyed (ADR-087 D4)",
     );
 
     expect(destroyed).toEqual(["vol-1"]);
+  });
+
+  // Temporal refuses what a cancelled run asks for inside its own scope, so
+  // the run's end was never told: its record stayed running and its step's
+  // container ran on to its limit (zaru ITEM-1984).
+  // A cancellation an older worker had already finished is replayed as it was.
+  it.each([
+    ["on this worker", false, ["WorkflowExecutionCancelled"]],
+    ["already ended on an older worker", true, []],
+  ])("tells the end of a run cancelled %s", async (_, passed, end) => {
+    if (passed) patchModel.passedBefore.add("cancelled-run-told");
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition({
+        BUILD: {
+          kind: "ContainerRun",
+          container_run_name: "build",
+          container_run_image: "node:22",
+          container_run_command: ["true"],
+          transitions: [],
+        },
+      }),
+    );
+    const told: string[] = [];
+    activityMocks.publishEventActivity.mockImplementation(
+      async (event: { event_type: string }) => {
+        if (
+          cancellationModel.rootCancelled &&
+          cancellationModel.nonCancellableDepth === 0
+        ) {
+          throw cancelled();
+        }
+        told.push(event.event_type);
+      },
+    );
+    activityMocks.executeContainerRunActivity.mockImplementation(async () => {
+      cancellationModel.rootCancelled = true;
+      throw cancelled();
+    });
+
+    await expect(
+      aegis_workflow({ workflow_id: "wf-1", input: {} }),
+    ).rejects.toMatchObject({ name: "CancelledFailure" });
+    patchModel.passedBefore.clear();
+
+    const ends = told.filter((event) => event.startsWith("WorkflowExecution"));
+    expect(ends).toEqual(["WorkflowExecutionStarted", ...end]);
   });
 
   it("destroys the workspace of a run superseded while it waits for its group", async () => {

@@ -8,6 +8,7 @@ import {
   uuid4,
   sleep,
   CancellationScope,
+  isCancellation,
 } from "@temporalio/workflow";
 import type { ActivityProxyOptions } from "@temporalio/workflow";
 import Handlebars from "handlebars";
@@ -1298,6 +1299,12 @@ interface GenericWorkflowInput {
  * Instead of compiling definitions to creating TS code, it fetches the definition
  * at runtime and executes it step-by-step.
  */
+/** How the run's end is told once Temporal has cancelled the run. */
+interface CancelledRun {
+  /** Set as soon as the run can publish its events. */
+  tell?: () => Promise<void>;
+}
+
 /**
  * The generic interpreter. Every concurrency group the run or one of its
  * states asked for is released when the run ends, whatever the outcome
@@ -1308,8 +1315,26 @@ export async function aegis_workflow(
 ): Promise<WorkflowResult> {
   // Registered before the humanInput signal, as every handler is, before any await.
   const groups = new RunGroups(workflowInfo().workflowId);
+  const cancelled: CancelledRun = {};
   try {
-    return await runAegisWorkflow(args, groups);
+    return await runAegisWorkflow(args, groups, cancelled);
+  } catch (error) {
+    // A cancelled run's own scope publishes nothing more, so its end is told
+    // outside it: the orchestrator then ends the run's record, its steps, its
+    // services and its networks (zaru ITEM-1984). An older worker asked for no
+    // such event, so its history is replayed without one.
+    if (isCancellation(error) && workflow.patched("cancelled-run-told")) {
+      await CancellationScope.nonCancellable(async () => {
+        try {
+          await cancelled.tell?.();
+        } catch (untold) {
+          workflow.log.warn("The end of a cancelled run could not be told", {
+            error: String(untold),
+          });
+        }
+      });
+    }
+    throw error;
   } finally {
     await CancellationScope.nonCancellable(() => groups.release());
   }
@@ -1318,6 +1343,7 @@ export async function aegis_workflow(
 async function runAegisWorkflow(
   args: GenericWorkflowInput,
   groups: RunGroups,
+  cancelled: CancelledRun,
 ): Promise<WorkflowResult> {
   const {
     workflow_id,
@@ -1387,6 +1413,9 @@ async function runAegisWorkflow(
       ...extra,
     });
   };
+
+  cancelled.tell = () =>
+    emit("WorkflowExecutionCancelled", { reason: "cancelled" });
 
   await emit("WorkflowExecutionStarted");
 
