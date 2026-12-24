@@ -1933,6 +1933,21 @@ describe("runImageBuildActivity", () => {
     });
   });
 
+  // A state with services is kept on the node whose worker answers.
+  describe("chooseStateNodeActivity", () => {
+    afterEach(() => advertiseNodeTaskQueue(undefined));
+
+    it("answers the queue of this worker's own node, or none when it polls none", async () => {
+      expect(await activitiesModule.chooseStateNodeActivity()).toEqual({});
+
+      advertiseNodeTaskQueue("aegis-agents@node-2");
+
+      expect(await activitiesModule.chooseStateNodeActivity()).toEqual({
+        task_queue: "aegis-agents@node-2",
+      });
+    });
+  });
+
   // AEGIS ADR-174 D6: the run's later states that use an unpushed image are
   // sent to the queue of the worker beside its build host.
   describe("with a queue of its node's own polled", () => {

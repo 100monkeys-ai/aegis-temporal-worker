@@ -224,8 +224,8 @@ function stopStateServicesActivityOn(taskQueue: string | undefined) {
  * start once every declared port accepts a connection, and they are removed
  * when the state ends, whatever its outcome. A service that does not start
  * fails the state with "service <name> of state <STATE> did not start:
- * <reason>". With `taskQueue`, the services start and stop on the build host
- * whose unpushed image the state uses (AEGIS ADR-174 D6).
+ * <reason>". With `taskQueue`, the services start and stop on that queue's
+ * node, where the state's steps run.
  */
 async function withStateServices<T>(
   state: WorkflowState,
@@ -276,6 +276,31 @@ async function withStateServices<T>(
   }
 }
 
+/**
+ * The queue of the node a container state with services runs on (AEGIS
+ * ADR-169). A service runs in the engine of the node that started it, and
+ * only that node's steps reach it, while every member's worker polls the
+ * run's queue: so the member that answers takes the state's services, its
+ * steps and their removal. None for a state without services, and none on a
+ * worker whose node is not named, which leaves the state on the run's queue.
+ */
+async function stateNodeQueue(
+  state: WorkflowState,
+  stateName: string,
+  visit: number,
+): Promise<string | undefined> {
+  if (!state.services || state.services.length === 0) return undefined;
+  if (state.kind !== "ContainerRun" && state.kind !== "ParallelContainerRun") {
+    return undefined;
+  }
+  if (!visitTakes("service-node", stateName, visit)) return undefined;
+  const answer = await proxyActivities<typeof activities>({
+    startToCloseTimeout: "1 minute",
+    retry: { maximumAttempts: 5 },
+  }).chooseStateNodeActivity();
+  return answer?.task_queue;
+}
+
 /** The message of an error's innermost cause: an activity's own reason. */
 function innermostMessage(error: unknown): string {
   let message = error instanceof Error ? error.message : String(error);
@@ -291,19 +316,33 @@ function innermostMessage(error: unknown): string {
 const CONTAINER_RUN_MARGIN_SECONDS = 60;
 
 /**
+ * Whether this visit of a state asks for the activity `change` put before its
+ * others. Temporal replays a run on the worker that takes it over, and a visit
+ * made on an older worker has no such activity in its history: asking for it
+ * would leave the run standing still. So a visit already made is repeated as
+ * it was, and a new one takes the change. The mark names the visit: one shared
+ * by the whole run would be found at its first visits too, once a later visit
+ * had left it.
+ */
+function visitTakes(change: string, stateName: string, visit: number): boolean {
+  return workflow.patched(`${change}:${stateName}:${visit}`);
+}
+
+/**
  * The activity that runs an ImageBuild state (AEGIS ADR-174): its limit is
  * the state's bound, which the build is also sent and stops at, plus a
  * margin. It retries only a transport error, since every outcome of a build
  * is answered, not thrown; a build sent again builds from the host's cache.
- * It runs on `taskQueue`, the run's build host's own (AEGIS ADR-174 D6).
+ * It runs on `taskQueue`, the run's build host's own (AEGIS ADR-174 D6), or
+ * on the run's queue for a build sent before a run had one.
  */
-function imageBuildActivity(boundSeconds: number, taskQueue: string) {
+function imageBuildActivity(boundSeconds: number, taskQueue?: string) {
   return proxyActivities<typeof activities>({
     startToCloseTimeout: `${boundSeconds + IMAGE_BUILD_MARGIN_SECONDS} seconds`,
     retry: {
       maximumAttempts: 3,
     },
-    taskQueue,
+    ...(taskQueue ? { taskQueue } : {}),
   }).runImageBuildActivity;
 }
 
@@ -920,6 +959,7 @@ async function runImageBuildStep(
   blackboard: Blackboard,
   bound: StateBound,
   buildHost: RunBuildHost,
+  visit: number,
   taskQueue?: string,
 ): Promise<any> {
   const build = state.image_build;
@@ -958,7 +998,9 @@ async function runImageBuildStep(
   try {
     const queue =
       taskQueue ??
-      (await runBuildHostQueue(buildHost, tenantId ?? "", bound.seconds));
+      (visitTakes("build-host", stateName, visit)
+        ? await runBuildHostQueue(buildHost, tenantId ?? "", bound.seconds)
+        : undefined);
     answer = await imageBuildActivity(bound.seconds, queue)(params);
   } catch (error) {
     const sentence = `image build: ${failureWithCauses(error)}`;
@@ -1661,13 +1703,15 @@ async function runAegisWorkflow(
         };
       }
 
+      const visit = stateVisitCounts[stateName];
       try {
         const enterAndRun = async () => {
           // A state's deploy environment is entered before anything of the
           // state's is held or started, and outside its timeout.
-          const refused = state.environment
-            ? await enterEnvironment(stateName, executionId, blackboard)
-            : undefined;
+          const refused =
+            state.environment && visitTakes("environment", stateName, visit)
+              ? await enterEnvironment(stateName, executionId, blackboard)
+              : undefined;
           if (refused) {
             await emit("WorkflowStateEntered", { state_name: stateName });
             return refused;
@@ -1682,37 +1726,45 @@ async function runAegisWorkflow(
           try {
             await emit("WorkflowStateEntered", { state_name: stateName });
             // AEGIS ADR-174 D6: a state that uses an unpushed image runs, with
-            // its services, on the host that built it.
-            const taskQueue = buildHostQueue(
+            // its services, on the host that built it. Any other state with
+            // services is kept on one node, asked for within its bound.
+            const imageQueue = buildHostQueue(
               stateName,
               stateImageTexts(state, (text) =>
                 renderTemplate(text, blackboard),
               ),
               unpushedImageQueues(blackboard),
             );
-            return await runWithinStateTimeout(state, stateName, (bound) =>
-              withStateServices(
-                state,
-                stateName,
-                blackboard,
-                executionId,
-                bound,
-                () =>
-                  executeState(
-                    state,
-                    stateName,
-                    blackboard,
-                    emit,
-                    executionId,
-                    humanSignal,
-                    Object.keys(definition.states),
-                    bound,
-                    security_context_name,
-                    taskQueue,
-                    buildHost,
-                  ),
-                taskQueue,
-              ),
+            return await runWithinStateTimeout(
+              state,
+              stateName,
+              async (bound) => {
+                const taskQueue =
+                  imageQueue ?? (await stateNodeQueue(state, stateName, visit));
+                return await withStateServices(
+                  state,
+                  stateName,
+                  blackboard,
+                  executionId,
+                  bound,
+                  () =>
+                    executeState(
+                      state,
+                      stateName,
+                      blackboard,
+                      emit,
+                      executionId,
+                      humanSignal,
+                      Object.keys(definition.states),
+                      bound,
+                      security_context_name,
+                      taskQueue,
+                      buildHost,
+                      visit,
+                    ),
+                  taskQueue,
+                );
+              },
             );
           } finally {
             if (state.concurrency) await groups.release(stateName);
@@ -1940,6 +1992,7 @@ async function executeState(
   securityContextName?: string,
   taskQueue?: string,
   buildHost: RunBuildHost = {},
+  visit = 1,
 ): Promise<any> {
   switch (state.kind) {
     case "Agent":
@@ -2801,6 +2854,7 @@ async function executeState(
         blackboard,
         bound,
         buildHost,
+        visit,
         taskQueue,
       );
 

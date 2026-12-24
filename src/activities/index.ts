@@ -1563,6 +1563,18 @@ export async function chooseBuildHostActivity(): Promise<{
   return { task_queue };
 }
 
+/**
+ * Answer the queue of this worker's own node, when it polls one: the node a
+ * state with services is then kept on. Asked on the run's queue, so any
+ * member may answer.
+ */
+export async function chooseStateNodeActivity(): Promise<{
+  task_queue?: string;
+}> {
+  const task_queue = advertisedNodeTaskQueue();
+  return task_queue ? { task_queue } : {};
+}
+
 /** An image build's outcome by the short name the workflow reads. */
 const IMAGE_BUILD_OUTCOMES: Record<string, ImageBuildAnswer["outcome"]> = {
   IMAGE_BUILD_OUTCOME_BUILT: "built",

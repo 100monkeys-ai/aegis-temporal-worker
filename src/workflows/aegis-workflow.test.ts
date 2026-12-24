@@ -25,6 +25,7 @@ const { activityMocks, terminalActivityMocks, executeAgentRpcMock } =
         runImageGenerateActivity: vi.fn(),
         runImageBuildActivity: vi.fn(),
         chooseBuildHostActivity: vi.fn(),
+        chooseStateNodeActivity: vi.fn(),
         createEphemeralWorkspaceActivity: vi.fn(),
         destroyWorkspaceVolumeActivity: vi.fn(),
         // A gated host action's approval wait: polling only, so retried.
@@ -89,6 +90,14 @@ const { cancellationModel } = vi.hoisted(() => ({
   cancellationModel: { rootCancelled: false, nonCancellableDepth: 0 },
 }));
 
+/**
+ * Temporal's `patched` as the tests model it: false for a mark of a visit the
+ * run made on a worker that did not have the change yet.
+ */
+const { patchModel } = vi.hoisted(() => ({
+  patchModel: { passedBefore: new Set<string>() },
+}));
+
 /** The concurrency group mutex as the run reaches it (ADR-050 E4). */
 const { groupMocks } = vi.hoisted(() => ({
   groupMocks: {
@@ -150,6 +159,7 @@ vi.mock("@temporalio/workflow", () => ({
     }
   },
   log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+  patched: (mark: string) => !patchModel.passedBefore.has(mark),
 }));
 
 import {
@@ -6896,6 +6906,123 @@ describe("aegis_workflow needs: fan-out and fan-in", () => {
   });
 });
 
+// Zaru ITEM-1733: Temporal replays a run on the worker that takes it over, and
+// leaves it standing still when the replay asks for an activity its history
+// does not hold. A visit made on an older worker is repeated as it was.
+describe("a run that an older worker began", () => {
+  const passedBefore = (...marks: string[]) =>
+    marks.forEach((mark) => patchModel.passedBefore.add(mark));
+  const optionsOf = (activity: string) =>
+    activityProxyReads
+      .filter((read) => read.activity === activity)
+      .map((read) => read.options as { taskQueue?: string });
+  const image = (target?: string) => ({
+    kind: "ImageBuild" as const,
+    image_build: {
+      name: "app",
+      source: { tree: "repos/app", revision: "r1" },
+      context: ".",
+      file: "Dockerfile",
+      destination: "app",
+    },
+    transitions: target ? [{ condition: "always" as const, target }] : [],
+  });
+
+  beforeEach(() => {
+    for (const fn of Object.values(activityMocks)) {
+      fn.mockReset();
+    }
+    activityProxyReads.length = 0;
+    activityMocks.publishEventActivity.mockResolvedValue(undefined);
+    activityMocks.executeContainerRunActivity.mockResolvedValue({
+      exit_code: 0,
+      stdout: "",
+      stderr: "",
+      duration_ms: 1,
+      attempts: 1,
+    });
+    activityMocks.chooseBuildHostActivity.mockResolvedValue({
+      task_queue: "aegis-agents@node-3",
+    });
+    activityMocks.runImageBuildActivity.mockResolvedValue({
+      outcome: "built",
+      image: `ghcr.io/x/app@sha256:${"a".repeat(64)}`,
+      node_id: "node-3",
+      duration_ms: 1,
+    });
+  });
+
+  afterEach(() => patchModel.passedBefore.clear());
+
+  it("asks no build host for a build it already sent, and asks one for its next", async () => {
+    passedBefore("build-host:FIRST:1");
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition({ FIRST: image("SECOND"), SECOND: image() }, "FIRST"),
+    );
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("completed");
+    expect(activityMocks.chooseBuildHostActivity).toHaveBeenCalledTimes(1);
+    expect(
+      optionsOf("runImageBuildActivity").map((options) => options.taskQueue),
+    ).toEqual([undefined, "aegis-agents@node-3"]);
+  });
+
+  it("enters no environment for a state it already passed", async () => {
+    passedBefore("environment:DEPLOY:1");
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          DEPLOY: {
+            kind: "ContainerRun",
+            container_run_name: "deploy",
+            container_run_image: "alpine:3.20",
+            container_run_command: ["true"],
+            environment: "production",
+            transitions: [],
+          },
+        },
+        "DEPLOY",
+      ),
+    );
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("completed");
+    expect(activityMocks.runHostActionActivity).not.toHaveBeenCalled();
+    expect(activityMocks.executeContainerRunActivity).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks no node for the services of a state it already passed", async () => {
+    passedBefore("service-node:TEST:1");
+    activityMocks.startStateServicesActivity.mockResolvedValue({
+      services: [],
+    });
+    activityMocks.stopStateServicesActivity.mockResolvedValue({ removed: 1 });
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          TEST: {
+            kind: "ContainerRun",
+            container_run_name: "test",
+            container_run_image: "alpine:3.20",
+            container_run_command: ["true"],
+            services: [{ name: "db", image: "ghcr.io/x/db:1" }],
+            transitions: [],
+          },
+        },
+        "TEST",
+      ),
+    );
+
+    await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(activityMocks.startStateServicesActivity).toHaveBeenCalledTimes(1);
+    expect(activityMocks.chooseStateNodeActivity).not.toHaveBeenCalled();
+  });
+});
+
 // AEGIS ADR-174: an ImageBuild state runs through the orchestrator's
 // RunImageBuild, never a ContainerRun. The worker renders the build, sends it
 // with the state's bound, and records the image or fails the state.
@@ -7290,6 +7417,93 @@ describe("an unpushed image's later states run on its build host", () => {
     expect(queuesOf("executeContainerRunActivity")).toEqual([
       queueOf("node-1"),
     ]);
+  });
+
+  // A service runs in the engine of the node that started it and only that
+  // node's steps reach it, so a state with services is kept on one node even
+  // when its images are pushed, as they are once a tree publishes.
+  describe("a state with services and no unpushed image", () => {
+    const pushed = `ghcr.io/100monkeys-ai/aegis/pgbouncer@sha256:${"d".repeat(64)}`;
+    const only = (state: ReturnType<typeof test>) =>
+      activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+        baseDefinition({ TEST: state }, "TEST"),
+      );
+
+    it("starts its services, runs its step and stops them on the node that takes it", async () => {
+      activityMocks.chooseStateNodeActivity.mockResolvedValue({
+        task_queue: queueOf("node-3"),
+      });
+      only(test("rust:1", pushed));
+
+      const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+      expect(result.status).toBe("completed");
+      expect(activityMocks.chooseStateNodeActivity).toHaveBeenCalledTimes(1);
+      expect(queuesOf("chooseStateNodeActivity")).toEqual([undefined]);
+      for (const activity of [
+        "startStateServicesActivity",
+        "executeContainerRunActivity",
+        "stopStateServicesActivity",
+      ]) {
+        expect(queuesOf(activity)).toEqual([queueOf("node-3")]);
+      }
+    });
+
+    it("stops them on that node when they do not start", async () => {
+      activityMocks.chooseStateNodeActivity.mockResolvedValue({
+        task_queue: queueOf("node-3"),
+      });
+      activityMocks.startStateServicesActivity.mockRejectedValue(
+        new Error("service pgbouncer of state TEST did not start: exited"),
+      );
+      only(test("rust:1", pushed));
+
+      const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+      expect(result.status).toBe("failed");
+      expect(activityMocks.executeContainerRunActivity).not.toHaveBeenCalled();
+      expect(queuesOf("stopStateServicesActivity")).toEqual([
+        queueOf("node-3"),
+      ]);
+    });
+
+    it("stays on the run's queue when the worker names no node", async () => {
+      activityMocks.chooseStateNodeActivity.mockResolvedValue({});
+      only(test("rust:1", pushed));
+
+      const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+      expect(result.status).toBe("completed");
+      expect(queuesOf("startStateServicesActivity")).toEqual([undefined]);
+      expect(queuesOf("executeContainerRunActivity")).toEqual([undefined]);
+    });
+
+    it("asks for no node for a state without services", async () => {
+      only({ ...test("rust:1", pushed), services: [] });
+
+      await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+      expect(activityMocks.chooseStateNodeActivity).not.toHaveBeenCalled();
+    });
+  });
+
+  it("asks for no node for a state its unpushed image already places", async () => {
+    activityMocks.runImageBuildActivity.mockResolvedValue(
+      built(local("c"), "node-2", { task_queue: queueOf("node-2") }),
+    );
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          PGBOUNCER_IMAGE: build("TEST"),
+          TEST: test("rust:1", "{{{PGBOUNCER_IMAGE.output.image}}}"),
+        },
+        "PGBOUNCER_IMAGE",
+      ),
+    );
+
+    await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(activityMocks.chooseStateNodeActivity).not.toHaveBeenCalled();
   });
 
   // Zaru ITEM-1681: every member's worker polls the run's queue, and one
