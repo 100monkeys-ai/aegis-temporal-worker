@@ -3255,43 +3255,51 @@ function parseTimeout(str: string): number {
   return v;
 }
 
-/** The longest tail of a failed step's stderr a failed run's reason quotes. */
-const FAILED_STEP_STDERR_TAIL = 500;
+/** The longest tail of a failed step's stderr, and of its stdout, a failed run's reason quotes. */
+const FAILED_STEP_TAIL = 500;
+
+/**
+ * What a failed run's reason quotes of the step that failed: the end of its
+ * stderr, or its error, and the end of its stdout, where many test tools
+ * print what failed. Starts with ": ", or is empty when it wrote neither.
+ */
+function failedStepSaid(step: Record<string, any>): string {
+  const tail = (text: unknown) =>
+    String(text ?? "")
+      .trim()
+      .slice(-FAILED_STEP_TAIL);
+  const stderr = tail(step.stderr ?? step.output?.stderr ?? step.error);
+  const stdout = tail(step.stdout ?? step.output?.stdout);
+  if (!stdout) return stderr ? `: ${stderr}` : "";
+  return `${stderr ? `: ${stderr}` : ""}; its output ended: ${stdout}`;
+}
 
 /**
  * The reason a run fails with when a step failed and no transition took its
  * failure: the state, and how it failed — its exit code, or each failed step
- * of a ParallelContainerRun with its exit code, and the tail of the stderr,
+ * of a ParallelContainerRun with its exit code, and the end of what it wrote,
  * or the step's error.
  */
 function unroutedFailureReason(state: string, output: unknown): string {
   const reason = `state '${state}' failed and no transition took its failure`;
   const out = (output ?? {}) as Record<string, any>;
-  const tail = (text: unknown) =>
-    String(text ?? "")
-      .trim()
-      .slice(-FAILED_STEP_STDERR_TAIL);
   if (Array.isArray(out.results)) {
     const failed = (out.results as Array<Record<string, any>>)
       .filter((r) => typeof r.exit_code === "number" && r.exit_code !== 0)
-      .map((r) => {
-        const stderr = tail(r.stderr);
-        return `step '${r.name}' exited ${r.exit_code}${stderr ? `: ${stderr}` : ""}`;
-      });
+      .map((r) => `step '${r.name}' exited ${r.exit_code}${failedStepSaid(r)}`);
     return failed.length > 0 ? `${reason}: ${failed.join("; ")}` : reason;
   }
   const exitCode = out.exit_code ?? out.output?.exit_code;
-  const detail = tail(out.stderr ?? out.output?.stderr ?? out.error);
   if (typeof exitCode === "number") {
-    return `${reason}: it exited ${exitCode}${detail ? `: ${detail}` : ""}`;
+    return `${reason}: it exited ${exitCode}${failedStepSaid(out)}`;
   }
-  return detail ? `${reason}: ${detail}` : reason;
+  return `${reason}${failedStepSaid(out)}`;
 }
 
 /**
  * The reason a run that ends in a terminal state saying `outcome: failed`
  * fails with: the state, and the state before it with its exit code and the
- * tail of its stderr when it has them.
+ * end of what it wrote when it has them.
  */
 function failedOutcomeReason(
   state: string,
@@ -3302,12 +3310,9 @@ function failedOutcomeReason(
   if (previous === null) return reason;
   const out = (previousOutput ?? {}) as Record<string, any>;
   const exitCode = out.exit_code ?? out.output?.exit_code;
-  const stderr = String(out.stderr ?? out.output?.stderr ?? out.error ?? "")
-    .trim()
-    .slice(-FAILED_STEP_STDERR_TAIL);
   const how =
     typeof exitCode === "number"
       ? `exited ${exitCode}`
       : `ended ${typeof out.status === "string" ? out.status : "as it did"}`;
-  return `${reason}; state '${previous}' before it ${how}${stderr ? `: ${stderr}` : ""}`;
+  return `${reason}; state '${previous}' before it ${how}${failedStepSaid(out)}`;
 }

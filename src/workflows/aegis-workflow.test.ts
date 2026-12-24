@@ -835,7 +835,7 @@ describe("aegis_workflow container orchestration behavior", () => {
     );
     activityMocks.executeContainerRunActivity.mockResolvedValue({
       exit_code: 1,
-      stdout: "",
+      stdout: "FAIL src/a.test.ts",
       stderr: "3 tests failed",
       duration_ms: 10,
       attempts: 1,
@@ -846,7 +846,7 @@ describe("aegis_workflow container orchestration behavior", () => {
     expect(result.status).toBe("failed");
     expect(result.final_state).toBe("FAILED");
     expect(result.error).toBe(
-      "the run ended in state 'FAILED', which says outcome: failed; state 'BUILD' before it exited 1: 3 tests failed",
+      "the run ended in state 'FAILED', which says outcome: failed; state 'BUILD' before it exited 1: 3 tests failed; its output ended: FAIL src/a.test.ts",
     );
     expect(activityMocks.publishEventActivity).toHaveBeenCalledWith(
       expect.objectContaining({ event_type: "WorkflowExecutionFailed" }),
@@ -1945,8 +1945,8 @@ describe("aegis_workflow container orchestration behavior", () => {
     );
     activityMocks.executeContainerRunActivity.mockResolvedValue({
       exit_code: 101,
-      stdout: "",
-      stderr: "error[E0308]: mismatched types",
+      stdout: `${"compiling\n".repeat(200)}test parse ... FAILED\n`,
+      stderr: "",
       duration_ms: 10,
       attempts: 1,
     });
@@ -1955,7 +1955,7 @@ describe("aegis_workflow container orchestration behavior", () => {
 
     expect(result.status).toBe("failed");
     expect(result.error).toBe(
-      "state 'BUILD' failed and no transition took its failure: it exited 101: error[E0308]: mismatched types",
+      `state 'BUILD' failed and no transition took its failure: it exited 101; its output ended: ${`${"compiling\n".repeat(200)}test parse ... FAILED`.slice(-500)}`,
     );
     expect(activityMocks.publishEventActivity).not.toHaveBeenCalledWith(
       expect.objectContaining({ event_type: "WorkflowExecutionCompleted" }),
@@ -1999,7 +1999,7 @@ describe("aegis_workflow container orchestration behavior", () => {
         {
           name: "lint",
           exit_code: 2,
-          stdout: "",
+          stdout: "src/a.rs:3 unused",
           stderr: "lint fail",
           duration_ms: 8,
         },
@@ -2011,7 +2011,7 @@ describe("aegis_workflow container orchestration behavior", () => {
     expect(result.status).toBe("failed");
     expect(result.final_state).toBe("TEST");
     expect(result.error).toBe(
-      "state 'TEST' failed and no transition took its failure: step 'lint' exited 2: lint fail",
+      "state 'TEST' failed and no transition took its failure: step 'lint' exited 2: lint fail; its output ended: src/a.rs:3 unused",
     );
     expect(activityMocks.publishEventActivity).toHaveBeenCalledWith(
       expect.objectContaining({ event_type: "WorkflowExecutionFailed" }),
