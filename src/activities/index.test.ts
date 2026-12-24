@@ -536,6 +536,56 @@ describe("executeContainerRunActivity", () => {
     },
   );
 
+  // Temporal refuses an answer over 2 MiB, and escape characters weigh six
+  // bytes each in it.
+  it("answers no more than its run may take, and tells the step's end", async () => {
+    executeContainerRunMock.mockResolvedValue({
+      exit_code: 0,
+      stdout: `${"\u001b".repeat(1024 * 1024)}\n97 passed\n`,
+      stderr: "",
+      duration_ms: 1,
+      attempts: 1,
+    });
+    const weigh = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+
+    const answer = await activitiesModule.executeContainerRunActivity(step);
+    expect(weigh(answer)).toBeLessThan(2_097_152);
+    expect(answer).toMatchObject({ exit_code: 0, attempts: 1 });
+    expect(answer.stdout.endsWith("\n97 passed\n")).toBe(true);
+
+    const small = await activitiesModule.executeContainerRunActivity({
+      ...step,
+      most_answered: 50_000,
+    });
+    expect(weigh(small)).toBeLessThanOrEqual(50_000);
+    // The orchestrator is not asked for it.
+    expect(executeContainerRunMock.mock.calls.at(-1)?.[0]).toEqual(step);
+  });
+
+  it("answers no more for parallel steps, all of them together", async () => {
+    executeContainerRunMock.mockImplementation(async ({ name }) => ({
+      exit_code: 0,
+      stdout: `${name.repeat(262_000)}\n${name} passed\n`,
+      stderr: `${name.repeat(262_000)}\n`,
+      duration_ms: 1,
+    }));
+    const answer = await activitiesModule.executeParallelContainerRunActivity({
+      execution_id: "wf-exec-8",
+      state_name: "TEST",
+      steps: [..."abcdef"].map((name) => ({
+        name,
+        image: "rust:1",
+        command: ["true"],
+      })),
+      completion: "all_succeed",
+    });
+    expect(Buffer.byteLength(JSON.stringify(answer))).toBeLessThan(2_097_152);
+    expect(answer.succeeded).toBe(6);
+    for (const { name, stdout } of answer.results) {
+      expect(stdout.endsWith(`\n${name} passed\n`)).toBe(true);
+    }
+  });
+
   // zaru ITEM-1946: a core that restarted knows the step sent again from
   // another by the call it is for, which each try of one activity names.
   it("names the call the step is for, the same on every try", async () => {
@@ -1938,6 +1988,20 @@ describe("runImageBuildActivity", () => {
       log: "",
       sentence: "node node-1 is not a build host",
     });
+  });
+
+  it("answers no more of a failed build's log than its run may take", async () => {
+    runImageBuildMock.mockResolvedValue({
+      outcome: "IMAGE_BUILD_OUTCOME_FAILED",
+      node_id: "node-1",
+      duration_ms: 1,
+      log: `${"\u001b[0m".repeat(262_000)}error: exit code 1`,
+      sentence: "the build failed",
+    });
+    const answer = await activitiesModule.runImageBuildActivity(params);
+    expect(Buffer.byteLength(JSON.stringify(answer))).toBeLessThan(2_097_152);
+    expect(answer.sentence).toBe("the build failed");
+    expect(answer.log.endsWith("error: exit code 1")).toBe(true);
   });
 
   // Zaru ITEM-1681: the build host that takes the question answers its own

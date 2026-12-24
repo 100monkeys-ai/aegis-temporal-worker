@@ -31,6 +31,7 @@ import type {
   StepCache,
 } from "../types.js";
 import * as activities from "../activities/index.js";
+import type { PublishEventParams } from "../activities/event-activities.js";
 import { RunGroups } from "./concurrency-group.js";
 import { customTransitionTemplate } from "./custom-expression.js";
 import {
@@ -42,6 +43,13 @@ import {
 } from "./build-host.js";
 import type { RunBuildHost } from "./build-host.js";
 import { imageBuildTaskQueue } from "../placement.js";
+import {
+  fitted,
+  jsonBytes,
+  lastPart,
+  once,
+  SendingRoom,
+} from "../step-outputs.js";
 
 /** A step's cache, its keys rendered against the blackboard (AEGIS ADR-050,
  *  Update of 2026-12-21, E7 item 1). */
@@ -964,6 +972,7 @@ async function runImageBuildStep(
   blackboard: Blackboard,
   bound: StateBound,
   buildHost: RunBuildHost,
+  room: SendingRoom,
   visit: number,
   taskQueue?: string,
 ): Promise<any> {
@@ -1006,7 +1015,10 @@ async function runImageBuildStep(
       (visitTakes("build-host", stateName, visit)
         ? await runBuildHostQueue(buildHost, tenantId ?? "", bound.seconds)
         : undefined);
-    answer = await imageBuildActivity(bound.seconds, queue)(params);
+    answer = await imageBuildActivity(
+      bound.seconds,
+      queue,
+    )({ ...params, most_answered: room.answer() });
   } catch (error) {
     const sentence = `image build: ${failureWithCauses(error)}`;
     return {
@@ -1285,6 +1297,9 @@ interface GenericWorkflowInput {
   security_context_name?: string;
   /** When this workflow is invoked as a child, the parent's execution ID. */
   parent_execution_id?: string;
+  /** The most the run's answer may weigh, when a parent run takes it into its
+   *  own history. */
+  most_answered?: number;
   /** ADR-113: structured references to files attached at dispatch time.
    * Surfaced into the blackboard as `attachments` so workflow templates can
    * reach them via `{{attachments}}`, threaded into agent gRPC calls as
@@ -1321,7 +1336,8 @@ export async function aegis_workflow(
   const groups = new RunGroups(workflowInfo().workflowId);
   const cancelled: CancelledRun = {};
   try {
-    return await runAegisWorkflow(args, groups, cancelled);
+    const result = await runAegisWorkflow(args, groups, cancelled);
+    return fitted(result, args.most_answered);
   } catch (error) {
     // A cancelled run's own scope publishes nothing more, so its end is told
     // outside it: the orchestrator then ends the run's record, its steps, its
@@ -1408,9 +1424,12 @@ async function runAegisWorkflow(
   // ahead of the one before. So steps that run side by side send theirs one
   // after the other: an event waits until the one before it was answered.
   let lastEvent: Promise<void> | undefined;
+  const room = new SendingRoom(workflowInfo);
   const emit = async (eventType: string, extra: any = {}) => {
     const sequence = temporalSequenceNumber++;
-    const event = {
+    // A step's output goes once with an event, and only as much of it as
+    // Temporal takes. What an activity is given is not compared on replay.
+    const event = once({
       event_type: eventType,
       execution_id: executionId,
       // The run's tenant, which the orchestrator always starts it with: it
@@ -1420,8 +1439,8 @@ async function runAegisWorkflow(
       workflow_id: workflowId,
       timestamp: new Date().toISOString(),
       ...extra,
-    };
-    const send = () => publishEventActivity(event);
+    }) as PublishEventParams;
+    const send = () => publishEventActivity(room.fit(event));
     // Nothing is awaited, and no mark is left, unless an event is under way:
     // a run whose steps follow one another keeps the history it always had,
     // and a run that sent these side by side on an older worker repeats that.
@@ -1802,6 +1821,7 @@ async function runAegisWorkflow(
                       stateName,
                       blackboard,
                       emit,
+                      room,
                       executionId,
                       humanSignal,
                       Object.keys(definition.states),
@@ -2040,6 +2060,7 @@ async function executeState(
   stateName: string,
   blackboard: Blackboard,
   emit: (eventType: string, extra?: any) => Promise<void>,
+  room: SendingRoom,
   executionId: string,
   humanSignal: HumanSignal,
   stateNames: readonly string[],
@@ -2141,14 +2162,10 @@ async function executeState(
               ? blackboard.workspace_volume_id
               : undefined;
 
-          const result = await agentRunActivity(
-            runLimitSeconds,
-            isTerminalValidationAgent,
-          )({
+          const run = {
             agentId: resolvedAgent,
             input: currentInput,
             intent: resolvedIntent,
-            context: blackboard,
             tenantId: blackboard.tenant_id as string | undefined,
             workflowExecutionId: executionId,
             securityContextName: securityContextName,
@@ -2162,7 +2179,11 @@ async function executeState(
             attachments: Array.isArray(blackboard.attachments)
               ? (blackboard.attachments as import("../types.js").AttachmentRef[])
               : undefined,
-          });
+          };
+          const result = await agentRunActivity(
+            runLimitSeconds,
+            isTerminalValidationAgent,
+          )({ ...run, context: room.fit(blackboard, jsonBytes(run)) });
 
           lastOutput = result;
 
@@ -2616,6 +2637,7 @@ async function executeState(
         run_as_user: state.container_run_run_as_user,
         read_only_root_filesystem:
           state.container_run_read_only_root_filesystem ?? false,
+        most_answered: room.answer(),
       });
 
       if (crResult.exit_code === 0) {
@@ -2669,7 +2691,10 @@ async function executeState(
             executionId: "",
             workflowExecutionId: executionId,
             tenantId: (blackboard.tenant_id as string) ?? "",
-            finalOutput: JSON.stringify(crStateResult),
+            // JSON within JSON: what it weighs can double.
+            finalOutput: JSON.stringify(
+              fitted(crStateResult, room.answer() / 2),
+            ),
             handlerConfigJson: JSON.stringify(state.output_handler),
             intent: (blackboard.intent as string) ?? "",
           });
@@ -2759,6 +2784,7 @@ async function executeState(
         completion: state.parallel_container_completion ?? "all_succeed",
         securityContextName,
         tenant_id: (blackboard.tenant_id as string | undefined) || undefined,
+        most_answered: room.answer(),
       });
 
       const byStep = Object.fromEntries(
@@ -2852,6 +2878,7 @@ async function executeState(
                 parent_execution_id: executionId,
                 security_context_name: securityContextName,
                 tenant_id: blackboard.tenant_id as string | undefined,
+                most_answered: room.answer(),
               },
             ],
             workflowId: `${childWorkflowId}-${childExecutionId}`,
@@ -2909,6 +2936,7 @@ async function executeState(
         blackboard,
         bound,
         buildHost,
+        room,
         visit,
         taskQueue,
       );
@@ -3291,9 +3319,7 @@ const FAILED_STEP_TAIL = 500;
  */
 function failedStepSaid(step: Record<string, any>): string {
   const tail = (text: unknown) =>
-    String(text ?? "")
-      .trim()
-      .slice(-FAILED_STEP_TAIL);
+    lastPart(String(text ?? "").trim(), FAILED_STEP_TAIL);
   const stderr = tail(step.stderr ?? step.output?.stderr ?? step.error);
   const stdout = tail(step.stdout ?? step.output?.stdout);
   if (!stdout) return stderr ? `: ${stderr}` : "";

@@ -101,6 +101,11 @@ const { patchModel } = vi.hoisted(() => ({
   },
 }));
 
+/** The run's history as Temporal tells its size. */
+const { historyModel } = vi.hoisted(() => ({
+  historyModel: { historyLength: 3, historySize: 0 },
+}));
+
 /** The concurrency group mutex as the run reaches it (ADR-050 E4). */
 const { groupMocks } = vi.hoisted(() => ({
   groupMocks: {
@@ -143,6 +148,7 @@ vi.mock("@temporalio/workflow", () => ({
   workflowInfo: vi.fn(() => ({
     workflowId: "exec-123",
     taskQueue: "aegis-agents",
+    ...historyModel,
   })),
   sleep: sleepMock,
   isCancellation: vi.fn(
@@ -227,6 +233,171 @@ describe("aegis_workflow container orchestration behavior", () => {
 
     expect(result.status).toBe("failed");
     expect(result.error).toContain("kind: ContainerRun");
+  });
+
+  // Temporal takes no payload over 2 MiB: neither what an activity is given or
+  // answers, nor what the run does. A run whose steps print much ends as they
+  // ended all the same.
+  describe("steps that print much", () => {
+    const LIMIT = 2_097_152;
+    const bytes = (value: unknown) =>
+      Buffer.byteLength(JSON.stringify(value) ?? "");
+    /** The heaviest payload Temporal was sent, and every event. */
+    let heaviest: number;
+    let events: Array<Record<string, any>>;
+
+    const taken = (value: unknown) => {
+      heaviest = Math.max(heaviest, bytes(value));
+      if (bytes(value) > LIMIT) {
+        throw new Error("Complete result exceeds size limit.");
+      }
+    };
+    const loud = (name: string, most: number) =>
+      `${name} began\n${name[0].repeat(most)}\n${name} ended\n`;
+    const printed = (name: string, stdout: number, stderr: number) => ({
+      name,
+      exit_code: 0,
+      stdout: loud(`${name} out`, stdout),
+      stderr: loud(`${name} err`, stderr),
+      duration_ms: 1,
+      attempts: 1,
+    });
+    const step = (name: string, transitions: unknown[] = [], more = {}) => ({
+      kind: "ContainerRun",
+      container_run_name: name,
+      container_run_image: "alpine:3.20",
+      container_run_command: ["true"],
+      transitions,
+      ...more,
+    });
+    const run = async (states: Record<string, any>, first: string) => {
+      activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+        baseDefinition(states, first),
+      );
+      const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+      taken(result);
+      return result;
+    };
+
+    beforeEach(() => {
+      heaviest = 0;
+      events = [];
+      activityMocks.publishEventActivity.mockImplementation(async (event) => {
+        taken(event);
+        events.push(event);
+      });
+    });
+
+    it("a deploy that succeeds with 1 MiB of output ends its run completed", async () => {
+      activityMocks.executeContainerRunActivity.mockResolvedValue(
+        printed("deploy", 1_040_000, 8_000),
+      );
+      const result = await run({ DEPLOY: step("deploy") }, "DEPLOY");
+
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe("completed");
+      const exited = events.find((e) => e.event_type === "WorkflowStateExited");
+      expect(exited?.output.stdout).toMatch(/deploy out ended\n$/);
+    });
+
+    it("an event carries a step's output once", async () => {
+      activityMocks.executeContainerRunActivity.mockResolvedValue(
+        printed("test", 10, 10),
+      );
+      const result = await run({ TEST: step("test") }, "TEST");
+
+      for (const event of events) {
+        const times = JSON.stringify(event).split("test out ended").length - 1;
+        expect(times).toBeLessThanOrEqual(1);
+      }
+      // Templates of a parent run read either place.
+      expect(result.output.stdout).toBe(result.output.output.stdout);
+    });
+
+    it("twelve loud steps, two of them parallel states, end the run completed", async () => {
+      activityMocks.executeContainerRunActivity.mockImplementation(
+        async ({ name }: { name: string }) => printed(name, 262_000, 262_000),
+      );
+      activityMocks.executeParallelContainerRunActivity.mockImplementation(
+        async ({ steps }: { steps: Array<{ name: string }> }) => ({
+          results: steps.map(({ name }) => printed(name, 150_000, 150_000)),
+          completion: "all_succeed",
+          overall_success: true,
+          succeeded: steps.length,
+          failed: 0,
+        }),
+      );
+      const states: Record<string, any> = {};
+      for (let i = 0; i < 12; i++) {
+        const next =
+          i < 11 ? [{ condition: "always", target: `S${i + 1}` }] : [];
+        states[`S${i}`] =
+          i % 6 === 5
+            ? {
+                kind: "ParallelContainerRun",
+                parallel_container_steps: ["a", "b", "c"].map((name) => ({
+                  name: `${name}${i}`,
+                  image: "alpine:3.20",
+                  command: ["true"],
+                })),
+                transitions: next,
+              }
+            : step(`s${i}`, next);
+      }
+      // The last step still reads all of the first one's output.
+      states.S10.container_run_env = { FIRST: "{{S0.stdout}}" };
+      const result = await run(states, "S0");
+
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe("completed");
+      const last = activityMocks.executeContainerRunActivity.mock.calls.at(-1);
+      expect(last?.[0].env.FIRST).toBe(printed("s0", 262_000, 0).stdout);
+      const ended = events.at(-1);
+      expect(ended?.event_type).toBe("WorkflowExecutionCompleted");
+      for (let i = 0; i < 12; i++) {
+        const state = ended?.final_blackboard[`S${i}`];
+        const stdout = (i % 6 === 5 ? state.results[2] : state).stdout;
+        expect(stdout).toMatch(/ out ended\n$/);
+        expect(stdout).toContain("bytes left out here");
+      }
+    });
+
+    it("an agent after loud steps is given a context that Temporal takes", async () => {
+      activityMocks.executeContainerRunActivity.mockImplementation(
+        async ({ name }: { name: string }) => printed(name, 262_000, 262_000),
+      );
+      activityMocks.executeAgentActivity.mockImplementation(async (params) => {
+        taken(params);
+        return { status: "completed", output: "Read.", execution_id: "e-1" };
+      });
+      const result = await run(
+        {
+          A: step("a", [{ condition: "always", target: "B" }]),
+          B: step("b", [{ condition: "always", target: "C" }]),
+          C: step("c", [{ condition: "always", target: "READ" }]),
+          READ: { kind: "Agent", agent: "reader", input: "x", transitions: [] },
+        },
+        "A",
+      );
+      expect(result.error).toBeUndefined();
+      const [{ context }] =
+        activityMocks.executeAgentActivity.mock.calls.at(-1) ?? [];
+      expect(context.A.stdout).toMatch(/a out ended\n$/);
+      expect(context.A.output.stdout).toBe(context.A.stdout);
+    });
+
+    it("a failed step's reason is cut between two characters", async () => {
+      activityMocks.executeContainerRunActivity.mockResolvedValue({
+        ...printed("test", 1, 1),
+        exit_code: 1,
+        stdout: "",
+        stderr: `${"😀".repeat(300)}!`,
+      });
+      const result = await run({ TEST: step("test") }, "TEST");
+      expect(result.status).toBe("failed");
+      expect(result.error).toMatch(/😀!$/);
+      expect((result.error as any).isWellFormed()).toBe(true);
+    });
   });
 
   // AEGIS ADR-169, Update of 2026-12-19 (where a service is declared).
@@ -7253,6 +7424,7 @@ describe("an ImageBuild state builds its image through RunImageBuild", () => {
       destination: "nuclear-notes/web",
       timeout: "900s",
       tenant_id: "tenant-a",
+      most_answered: expect.any(Number),
     });
     expect(proxyActivities).toHaveBeenCalledWith({
       startToCloseTimeout: "960 seconds",

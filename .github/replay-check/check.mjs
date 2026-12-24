@@ -77,6 +77,12 @@ const CASES = {
       },
     },
   },
+  // An older worker sent its output twice with an event. The whole history
+  // stays under the 4 MiB this check's own client takes.
+  "loud-step": {
+    made: "executeContainerRunActivity",
+    step: { ...container, container_run_name: "loud" },
+  },
   environment: {
     made: "executeContainerRunActivity",
     step: { ...container, environment: "production" },
@@ -245,9 +251,9 @@ const activities = {
     status: "completed",
     final_score: 1,
   }),
-  executeContainerRunActivity: async () => ({
+  executeContainerRunActivity: async ({ name }) => ({
     exit_code: 0,
-    stdout: "",
+    stdout: name === "loud" ? "─".repeat(100_000) : "",
     stderr: "",
     duration_ms: 1,
     attempts: 1,

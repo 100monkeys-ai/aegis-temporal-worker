@@ -31,6 +31,7 @@ import type {
 } from "../types.js";
 import { fetchWorkflowDefinition } from "./workflow-activities.js";
 import { advertisedNodeTaskQueue } from "../placement.js";
+import { fitted } from "../step-outputs.js";
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -1349,11 +1350,15 @@ function refusalOf(error: unknown, type: string): unknown {
  * Retry logic is handled inside the Rust use case (RunContainerStepUseCase);
  * max_attempts controls how many times the orchestrator retries before surfacing failure.
  * A step refused before any container fails with the orchestrator's sentence
- * and is not asked again.
+ * and is not asked again. Its answer weighs at most `most_answered`, for it
+ * goes into the run's history.
  */
-export async function executeContainerRunActivity(
-  params: ExecuteContainerRunRequest,
-): Promise<ExecuteContainerRunResponse> {
+export async function executeContainerRunActivity({
+  most_answered,
+  ...params
+}: ExecuteContainerRunRequest & {
+  most_answered?: number;
+}): Promise<ExecuteContainerRunResponse> {
   logger.info(
     { state_name: params.state_name, image: params.image },
     "Executing container run activity",
@@ -1372,7 +1377,7 @@ export async function executeContainerRunActivity(
       },
       "Container run activity completed",
     );
-    return response;
+    return fitted(response, most_answered);
   } catch (error) {
     logger.error(
       { error, state_name: params.state_name },
@@ -1399,6 +1404,8 @@ export async function executeParallelContainerRunActivity(params: {
   image_pull_policy?: string;
   securityContextName?: string;
   tenant_id?: string;
+  /** The most the steps' answer may weigh, all of them together. */
+  most_answered?: number;
 }): Promise<{
   results: Array<{
     name: string;
@@ -1505,13 +1512,16 @@ export async function executeParallelContainerRunActivity(params: {
     "Parallel container run activity completed",
   );
 
-  return {
-    results,
-    overall_success,
-    succeeded: successCount,
-    failed: results.length - successCount,
-    completion: params.completion,
-  };
+  return fitted(
+    {
+      results,
+      overall_success,
+      succeeded: successCount,
+      failed: results.length - successCount,
+      completion: params.completion,
+    },
+    params.most_answered,
+  );
 }
 
 /**
@@ -1620,6 +1630,8 @@ export async function runImageBuildActivity(
     build_args: Record<string, string>;
     timeout: string;
     tenant_id?: string;
+    /** The most the answer may weigh, its log included. */
+    most_answered?: number;
   },
 ): Promise<ImageBuildAnswer> {
   logger.info(
@@ -1669,5 +1681,5 @@ export async function runImageBuildActivity(
   // queue only this node's worker polls lets the run's later states follow it.
   const nodeQueue = advertisedNodeTaskQueue();
   if (answer.outcome === "built" && nodeQueue) answer.task_queue = nodeQueue;
-  return answer;
+  return fitted(answer, params.most_answered);
 }
