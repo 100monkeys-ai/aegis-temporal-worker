@@ -65,6 +65,31 @@ jobs:
       - name: Run tests
         run: npm test
 
+  # Runs that the live worker began go on when this commit's worker takes
+  # them over; else they would stand still after the deploy. Docker Publish
+  # waits for the whole of CI, so such an image is never published.
+  replay:
+    name: Replay
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+
+      - name: Build the image
+        run: docker build -t aegis-temporal-worker:ci .
+
+      - name: Runs begun on each live image go on with this one
+        run: |
+          images="$(.github/replay-check/live.sh list)"
+          for old in $images; do
+            .github/replay-check/run.sh "$old" aegis-temporal-worker:ci
+          done
+
   image:
     name: Image
     runs-on: ubuntu-latest

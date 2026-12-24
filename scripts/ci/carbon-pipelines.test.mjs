@@ -44,6 +44,7 @@ const JOBS = {
     "lint-and-build": [CI, "LINT_AND_BUILD"],
     test: [CI, "TEST"],
     image: [CI, "IMAGE"],
+    replay: "replays runs of the image GitHub deployed, before GitHub publishes the next one: stays on GitHub until the cutover (ADR-0229 D2)",
   },
   "security.yml": {
     "npm-audit": [SECURITY, "NPM_AUDIT"],
@@ -52,6 +53,7 @@ const JOBS = {
   "docker-publish.yml": {
     "build-and-push": "publishes the image to ghcr.io: stays on GitHub until the cutover (ADR-0229 D2)",
     deploy: "dispatches aegis-platform-deployment's deploy-pod.yml: stays on GitHub until the cutover (ADR-0229 D2)",
+    "mark-live": "records which image that deploy made live: stays on GitHub until the cutover (ADR-0229 D2)",
   },
   "npm-publish.yml": {
     verify: [CI, "LINT_AND_BUILD", "TEST"],
