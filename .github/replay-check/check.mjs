@@ -47,6 +47,16 @@ const container = {
   container_run_command: ["true"],
 };
 
+const containers = {
+  kind: "ParallelContainerRun",
+  parallel_container_steps: ["a", "b"].map((name) => ({
+    name,
+    image: "alpine:3.20",
+    command: ["true"],
+  })),
+};
+const gate = { kind: "Human", prompt: "Again?", timeout: "3600s" };
+
 /**
  * Each case: its step, and the activity a run makes once there. A state kind,
  * or a part of one that asks for steps of its own, has its case here: a kind
@@ -85,13 +95,24 @@ const CASES = {
   },
   "parallel-containers": {
     made: "executeParallelContainerRunActivity",
-    step: {
-      kind: "ParallelContainerRun",
-      parallel_container_steps: ["a", "b"].map((name) => ({
-        name,
-        image: "alpine:3.20",
-        command: ["true"],
-      })),
+    step: containers,
+  },
+  // Steps that run side by side, before its first gate and again after it, so
+  // the new image both repeats the old one's order and makes its own.
+  "side-by-side": {
+    made: "executeContainerRunActivity",
+    states: {
+      STEP: { kind: "Action", action: "update_blackboard", transitions: [] },
+      LEFT: { ...container, needs: ["STEP"], transitions: [] },
+      RIGHT: { ...containers, needs: ["STEP"], transitions: [] },
+      GATE: { ...gate, needs: ["LEFT", "RIGHT"], transitions: [] },
+      LEFT_AGAIN: { ...container, needs: ["GATE"], transitions: [] },
+      RIGHT_AGAIN: { ...containers, needs: ["GATE"], transitions: [] },
+      GATE_AGAIN: {
+        ...gate,
+        needs: ["LEFT_AGAIN", "RIGHT_AGAIN"],
+        transitions: [],
+      },
     },
   },
   agent: {
@@ -156,15 +177,13 @@ const definitionOf = (name) => ({
   context: {},
   ...(CASES[name].storage ? { spec_storage: CASES[name].storage } : {}),
   ...(CASES[name].concurrency ? { concurrency: CASES[name].concurrency } : {}),
-  states: {
+  states: CASES[name].states ?? {
     STEP: {
       ...CASES[name].step,
       transitions: [{ condition: "always", target: "GATE" }],
     },
     GATE: {
-      kind: "Human",
-      prompt: "Again?",
-      timeout: "3600s",
+      ...gate,
       transitions: [
         { condition: "input_equals", value: "again", target: "STEP" },
         { condition: "input_equals", value: "done", target: "END" },

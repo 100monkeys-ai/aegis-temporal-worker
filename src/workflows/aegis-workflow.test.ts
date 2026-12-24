@@ -95,7 +95,10 @@ const { cancellationModel } = vi.hoisted(() => ({
  * run made on a worker that did not have the change yet.
  */
 const { patchModel } = vi.hoisted(() => ({
-  patchModel: { passedBefore: new Set<string>() },
+  patchModel: {
+    passedBefore: new Set<string>(),
+    asked: undefined as ((mark: string) => void) | undefined,
+  },
 }));
 
 /** The concurrency group mutex as the run reaches it (ADR-050 E4). */
@@ -162,7 +165,10 @@ vi.mock("@temporalio/workflow", () => ({
     }
   },
   log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
-  patched: (mark: string) => !patchModel.passedBefore.has(mark),
+  patched: (mark: string) => {
+    patchModel.asked?.(mark);
+    return !patchModel.passedBefore.has(mark);
+  },
 }));
 
 import {
@@ -6835,6 +6841,130 @@ describe("aegis_workflow needs: fan-out and fan-in", () => {
     expect(failed).toHaveLength(1);
     expect(failed[0].error).toContain("held back: D");
     expect(eventsOf("WorkflowExecutionCompleted")).toHaveLength(0);
+  });
+
+  // The orchestrator applies a run's events in order and refuses one that is
+  // ahead. Side by side, steps sent theirs at the same time; one that was
+  // refused three times was given up, every later one was then ahead for good,
+  // the end of the run among them, and the run stood as running for ever.
+  describe("events of steps that run side by side", () => {
+    const FAN = {
+      START: step("START"),
+      ...Object.fromEntries(
+        ["A", "B", "C", "D"].map((name) => [name, step(name, ["START"])]),
+      ),
+    };
+
+    /** The orchestrator's intake: it takes the next event only. */
+    function orderedIntake() {
+      const seen = { applied: 0, refused: [] as number[], most: 0, now: 0 };
+      activityMocks.publishEventActivity.mockImplementation(
+        async (event: { temporal_sequence_number: number }) => {
+          seen.now++;
+          seen.most = Math.max(seen.most, seen.now);
+          const ahead = event.temporal_sequence_number !== seen.applied + 1;
+          // Shorter than a step, as an answer is.
+          for (let i = 0; i < 5; i++) await Promise.resolve();
+          seen.now--;
+          if (ahead) {
+            seen.refused.push(event.temporal_sequence_number);
+            throw new Error(
+              `event ${event.temporal_sequence_number} is ahead of the sequence`,
+            );
+          }
+          seen.applied = event.temporal_sequence_number;
+        },
+      );
+      return seen;
+    }
+
+    afterEach(() => patchModel.passedBefore.clear());
+
+    it("are sent one after the other, and the run ends", async () => {
+      activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+        baseDefinition(FAN, "START"),
+      );
+      const { overlaps } = recordSteps();
+      const seen = orderedIntake();
+
+      const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+      expect(seen.refused).toEqual([]);
+      expect(seen.most).toBe(1);
+      expect(result.status).toBe("completed");
+      expect(eventsOf("WorkflowStateExited")).toHaveLength(5);
+      // The steps themselves still run side by side.
+      expect(overlaps.some(([, others]) => others.length > 0)).toBe(true);
+    });
+
+    it("one that is lost does not keep the later ones from being sent", async () => {
+      activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+        baseDefinition(FAN, "START"),
+      );
+      recordSteps();
+      activityMocks.publishEventActivity.mockImplementation(
+        async (event: { event_type: string; state_name?: string }) => {
+          await yieldTurns();
+          if (
+            event.event_type === "WorkflowStateEntered" &&
+            event.state_name === "B"
+          ) {
+            throw new Error("lost");
+          }
+        },
+      );
+
+      const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+      expect(result.status).toBe("failed");
+      expect(eventsOf("WorkflowStateExited").map((e) => e.state_name)).toEqual(
+        expect.arrayContaining(["A", "C", "D"]),
+      );
+      expect(eventsOf("WorkflowExecutionFailed")).toHaveLength(1);
+    });
+
+    it("are repeated as they were for a run that sent them side by side", async () => {
+      activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+        baseDefinition(FAN, "START"),
+      );
+      recordSteps();
+      for (let i = 1; i < 60; i++) {
+        patchModel.passedBefore.add(`events-in-order:${i}`);
+      }
+      let now = 0;
+      let most = 0;
+      activityMocks.publishEventActivity.mockImplementation(async () => {
+        most = Math.max(most, ++now);
+        await yieldTurns();
+        now--;
+      });
+
+      const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+      expect(result.status).toBe("completed");
+      expect(most).toBeGreaterThan(1);
+    });
+
+    it("leave no mark in a run whose steps follow one another", async () => {
+      const marks: string[] = [];
+      patchModel.asked = (mark) => marks.push(mark);
+      try {
+        activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+          baseDefinition({ A: step("A"), B: step("B", ["A"]) }, "A"),
+        );
+        recordSteps();
+        orderedIntake();
+
+        const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+        expect(result.status).toBe("completed");
+        expect(marks.filter((m) => m.startsWith("events-in-order"))).toEqual(
+          [],
+        );
+      } finally {
+        patchModel.asked = undefined;
+      }
+    });
   });
 
   it("reports a needs state the run never reached as skipped", async () => {

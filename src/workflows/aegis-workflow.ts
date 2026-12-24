@@ -1404,18 +1404,38 @@ async function runAegisWorkflow(
     },
   };
 
+  // The orchestrator applies a run's events in order and refuses one that is
+  // ahead of the one before. So steps that run side by side send theirs one
+  // after the other: an event waits until the one before it was answered.
+  let lastEvent: Promise<void> | undefined;
   const emit = async (eventType: string, extra: any = {}) => {
-    await publishEventActivity({
+    const sequence = temporalSequenceNumber++;
+    const event = {
       event_type: eventType,
       execution_id: executionId,
       // The run's tenant, which the orchestrator always starts it with: it
       // checks the run is that tenant's before it takes the event.
       tenant_id: tenant_id ?? "",
-      temporal_sequence_number: temporalSequenceNumber++,
+      temporal_sequence_number: sequence,
       workflow_id: workflowId,
       timestamp: new Date().toISOString(),
       ...extra,
-    });
+    };
+    const send = () => publishEventActivity(event);
+    // Nothing is awaited, and no mark is left, unless an event is under way:
+    // a run whose steps follow one another keeps the history it always had,
+    // and a run that sent these side by side on an older worker repeats that.
+    const before = lastEvent;
+    const sent: Promise<void> =
+      before !== undefined && workflow.patched(`events-in-order:${sequence}`)
+        ? before.then(send, send)
+        : send();
+    lastEvent = sent;
+    try {
+      await sent;
+    } finally {
+      if (lastEvent === sent) lastEvent = undefined;
+    }
   };
 
   cancelled.tell = () =>
