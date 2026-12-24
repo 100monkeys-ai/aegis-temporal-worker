@@ -64,6 +64,33 @@ describe("Database.saveWorkflowDefinition", () => {
     ]);
   });
 
+  // AEGIS DEC-69 clause 2: equal definitions have equal hashes, whatever the
+  // order of their keys, and a changed definition has another.
+  it("hashes a definition by its content", async () => {
+    const { Database } = await import("./database.js");
+    const database = new Database();
+    const hashOf = async (name: string, context: Record<string, unknown>) => {
+      queryMock.mockResolvedValueOnce({ rows: [], rowCount: 1 });
+      await database.saveWorkflowDefinition({
+        workflow_id: "wf-1",
+        tenant_id: "local",
+        name,
+        version: "1.0.0",
+        initial_state: "START",
+        context,
+        states: {},
+      });
+      return (queryMock.mock.lastCall as [string, unknown[]])[1][6];
+    };
+
+    const hash = await hashOf("Aa", { a: { b: 1, c: [2, 3] }, d: 4 });
+    expect(hash).toMatch(/^[0-9a-f]{64}$/);
+    expect(await hashOf("Aa", { d: 4, a: { c: [2, 3], b: 1 } })).toBe(hash);
+    expect(await hashOf("Aa", { a: { b: 1, c: [3, 2] }, d: 4 })).not.toBe(hash);
+    // "Aa" and "BB" are equal to the 32-bit string hash this replaced.
+    expect(await hashOf("BB", { a: { b: 1, c: [2, 3] }, d: 4 })).not.toBe(hash);
+  });
+
   // AEGIS ITEM-198: the upsert is keyed on workflow_id alone, so it must only
   // update a row the registering tenant already owns; a registration naming
   // another tenant's workflow_id writes no row and is refused.

@@ -3,6 +3,7 @@
  * Manages workflow definition persistence for multi-worker coordination
  */
 
+import { createHash } from "node:crypto";
 import pkg from "pg";
 const { Pool } = pkg;
 import { config } from "./config.js";
@@ -233,17 +234,18 @@ export class Database {
   }
 
   /**
-   * Simple hash function for definition versioning
+   * SHA-256 of the definition with every object's keys in order, so that the
+   * order they arrived in does not change it (AEGIS DEC-69 clause 2).
    */
   private hashDefinition(definition: TemporalWorkflowDefinition): string {
-    const str = JSON.stringify(definition);
-    let hash = 0;
-    for (let i = 0; i < str.length; i++) {
-      const char = str.charCodeAt(i);
-      hash = (hash << 5) - hash + char;
-      hash = hash & hash; // Convert to 32-bit integer
-    }
-    return hash.toString(36);
+    const canonical = JSON.stringify(definition, (_key, value) =>
+      value && typeof value === "object" && !Array.isArray(value)
+        ? Object.fromEntries(
+            Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1)),
+          )
+        : value,
+    );
+    return createHash("sha256").update(canonical).digest("hex");
   }
 }
 
