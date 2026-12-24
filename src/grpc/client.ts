@@ -898,10 +898,12 @@ class AegisRuntimeClient {
   /**
    * Execute a deterministic container step without an LLM loop (ADR-050).
    * The worker's service account acts in the run's tenant, named by
-   * `x-tenant-id` and by the request's `tenant_id`.
+   * `x-tenant-id` and by the request's `tenant_id`. `call` names what the
+   * step is sent for, the same when it is sent again.
    */
   async executeContainerRun(
     request: ExecuteContainerRunRequest,
+    call?: string,
   ): Promise<ExecuteContainerRunResponse> {
     const token = await getServiceToken();
     const meta = new grpc.Metadata();
@@ -909,6 +911,7 @@ class AegisRuntimeClient {
     if (request.tenant_id) {
       meta.add("x-tenant-id", request.tenant_id);
     }
+    if (call) meta.add("x-aegis-step-call", call);
     await this.waitForChannel("ExecuteContainerRun");
     return new Promise((resolve, reject) => {
       this.client.ExecuteContainerRun(

@@ -536,6 +536,33 @@ describe("executeContainerRunActivity", () => {
     },
   );
 
+  // zaru ITEM-1946: a core that restarted knows the step sent again from
+  // another by the call it is for, which each try of one activity names.
+  it("names the call the step is for, the same on every try", async () => {
+    executeContainerRunMock.mockResolvedValue({ exit_code: 0 });
+    try {
+      for (const attempt of [1, 2]) {
+        activityContext.current = {
+          info: {
+            activityId: "7",
+            attempt,
+            workflowExecution: { workflowId: "wf-exec-8", runId: "run-1" },
+          },
+        };
+        await activitiesModule.executeContainerRunActivity(step);
+      }
+    } finally {
+      activityContext.current = undefined;
+    }
+    await activitiesModule.executeContainerRunActivity(step);
+
+    expect(executeContainerRunMock.mock.calls.map((c) => c[1])).toEqual([
+      "run-1/7",
+      "run-1/7",
+      undefined,
+    ]);
+  });
+
   it("leaves a transport error to the activity's retries", async () => {
     const unavailable = grpcError(14, "connection refused");
     executeContainerRunMock.mockRejectedValue(unavailable);

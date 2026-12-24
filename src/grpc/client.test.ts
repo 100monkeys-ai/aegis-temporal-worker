@@ -892,16 +892,24 @@ describe("AegisRuntimeClient.executeContainerRun", () => {
     });
 
     const { aegisRuntimeClient } = await import("./client.js");
-    await aegisRuntimeClient.executeContainerRun({
+    const step = {
       execution_id: "exec-1",
       state_name: "BUILD",
       name: "BUILD",
       image: "node:24",
       command: ["npm", "test"],
-    });
+    };
+    await aegisRuntimeClient.executeContainerRun(step);
+    await aegisRuntimeClient.executeContainerRun(step, "run-1/7");
 
     const [, meta] = executeContainerRunMock.mock.calls[0];
     expect(meta.entries).toEqual([["authorization", "Bearer test-token"]]);
+    // The step's call, where the caller names one (zaru ITEM-1946).
+    const [, called] = executeContainerRunMock.mock.calls[1];
+    expect(called.entries).toEqual([
+      ["authorization", "Bearer test-token"],
+      ["x-aegis-step-call", "run-1/7"],
+    ]);
   });
 });
 

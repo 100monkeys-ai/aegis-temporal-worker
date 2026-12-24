@@ -452,6 +452,18 @@ function currentActivityContext(): Context | undefined {
 }
 
 /**
+ * The call a container step is sent for: this activity of this workflow run,
+ * the same on each of its tries. A core that restarted while the step ran
+ * takes the step's container over for the same call, and removes it for any
+ * other (zaru ITEM-1946). None outside an activity.
+ */
+function containerStepCall(): string | undefined {
+  const info = currentActivityContext()?.info;
+  const runId = info?.workflowExecution?.runId;
+  return info?.activityId && runId ? `${runId}/${info.activityId}` : undefined;
+}
+
+/**
  * Ask the orchestrator to cancel a run this step started. A refused cancel is
  * logged and never fails the step.
  */
@@ -1348,7 +1360,10 @@ export async function executeContainerRunActivity(
   );
 
   try {
-    const response = await aegisRuntimeClient.executeContainerRun(params);
+    const response = await aegisRuntimeClient.executeContainerRun(
+      params,
+      containerStepCall(),
+    );
     logger.info(
       {
         state_name: params.state_name,
@@ -1406,6 +1421,8 @@ export async function executeParallelContainerRunActivity(params: {
     "Executing parallel container run activity",
   );
 
+  // The steps of one state share its call; the core tells them by name.
+  const call = containerStepCall();
   const settled = await Promise.allSettled(
     params.steps.map(async (step) => {
       const request: ExecuteContainerRunRequest = {
@@ -1434,7 +1451,10 @@ export async function executeParallelContainerRunActivity(params: {
         run_as_user: step.run_as_user,
         read_only_root_filesystem: step.read_only_root_filesystem ?? false,
       };
-      const response = await aegisRuntimeClient.executeContainerRun(request);
+      const response = await aegisRuntimeClient.executeContainerRun(
+        request,
+        call,
+      );
       return { name: step.name, ...response };
     }),
   );
