@@ -285,16 +285,20 @@ async function withStateServices<T>(
  * steps and their removal. None for a state without services, and none on a
  * worker whose node is not named, which leaves the state on the run's queue.
  */
-async function stateNodeQueue(
+function stateNodeQueue(
   state: WorkflowState,
   stateName: string,
   visit: number,
-): Promise<string | undefined> {
+): Promise<string | undefined> | undefined {
   if (!state.services || state.services.length === 0) return undefined;
   if (state.kind !== "ContainerRun" && state.kind !== "ParallelContainerRun") {
     return undefined;
   }
   if (!visitTakes("service-node", stateName, visit)) return undefined;
+  return chosenNodeQueue();
+}
+
+async function chosenNodeQueue(): Promise<string | undefined> {
   const answer = await proxyActivities<typeof activities>({
     startToCloseTimeout: "1 minute",
     retry: { maximumAttempts: 5 },
@@ -1764,13 +1768,9 @@ async function runAegisWorkflow(
               ),
               unpushedImageQueues(blackboard),
             );
-            return await runWithinStateTimeout(
-              state,
-              stateName,
-              async (bound) => {
-                const taskQueue =
-                  imageQueue ?? (await stateNodeQueue(state, stateName, visit));
-                return await withStateServices(
+            return await runWithinStateTimeout(state, stateName, (bound) => {
+              const start = (taskQueue?: string) =>
+                withStateServices(
                   state,
                   stateName,
                   blackboard,
@@ -1793,8 +1793,14 @@ async function runAegisWorkflow(
                     ),
                   taskQueue,
                 );
-              },
-            );
+              // Nothing is awaited unless a node is asked for: a wait here
+              // would put the state's timer before its first activity, and
+              // a run begun on an older worker holds them the other way.
+              const chosen = imageQueue
+                ? undefined
+                : stateNodeQueue(state, stateName, visit);
+              return chosen ? chosen.then(start) : start(imageQueue);
+            });
           } finally {
             if (state.concurrency) await groups.release(stateName);
           }

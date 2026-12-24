@@ -6046,9 +6046,9 @@ describe("an Action state runs the workflow's own operation", () => {
         {
           DEPLOY: {
             kind: "ContainerRun",
-            name: "deploy",
-            image: "alpine:3.20",
-            command: ["true"],
+            container_run_name: "deploy",
+            container_run_image: "alpine:3.20",
+            container_run_command: ["true"],
             ...(environment ? { environment } : {}),
             transitions: [
               { condition: "on_success", target: "COMPLETE" },
