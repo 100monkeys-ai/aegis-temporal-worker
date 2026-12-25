@@ -16,15 +16,19 @@
 #   node  docker/library/node 24-slim  sha256:c86ecead…  (the Dockerfile's, both stages)
 name: aegis-temporal-worker-security
 
-# push to main is lane.landed, and security.yml's weekly cron, Mondays 06:00
-# UTC, the schedule. A lane's patches start nothing (Jeshua, 2026-12-23, zaru
-# ITEM-1341). security.yml does not run on tags.
+# A cut's candidate runs this (cut.prepared), and so does security.yml's weekly
+# cron, Mondays 06:00 UTC: new advisories appear while the code stands still. A
+# landing and a lane's patches start nothing (zaru ITEM-1341, 2026-12-25).
 on:
-  lane.landed: {}
+  cut.prepared: {}
+  manual: {}
   schedule: { cron: '0 6 * * 1' }
 
+# A candidate's group is its snapshot and a trunk run's its revision, so neither
+# cancels the other: cancel_in_progress cancels only a run of the same lane or
+# revision (ADR-0217 D3.10).
 concurrency:
-  group: 'aegis-temporal-worker-security-{{#if input.carbon_pipeline.lane}}lane-{{input.carbon_pipeline.lane}}{{else}}rev-{{input.carbon_pipeline.revision_id}}{{/if}}'
+  group: 'aegis-temporal-worker-security-{{#if input.carbon_pipeline.lane}}lane-{{input.carbon_pipeline.lane}}{{else}}{{#if input.carbon_pipeline.snapshot_id}}cut-{{input.carbon_pipeline.snapshot_id}}{{else}}rev-{{input.carbon_pipeline.revision_id}}{{/if}}{{/if}}'
   cancel_in_progress: true
 
 spec:

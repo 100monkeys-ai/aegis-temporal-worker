@@ -9,11 +9,10 @@
 // - `.carbon/pipelines` holds any file but the two pipelines below;
 // - a pipeline's envelope is not exactly `name`, `on`, `concurrency` and
 //   `spec`, its name is not its file's, or its spec is not a Workflow;
-// - a pipeline's triggers are not GitHub's, translated: push to main is
-//   `lane.landed`, a pull request no trigger (a lane runs ci only when
-//   asked, `manual`), a version tag `cut.taken` (npm-publish.yml's verify job, which
-//   runs lint, build and test on the tag), and security.yml's weekly cron
-//   its `schedule`;
+// - a pipeline does not start on a cut's candidate (`cut.prepared`) and by
+//   hand (`manual`, which is how a lane runs it), or starts on a landing or on
+//   the cut itself (zaru ITEM-1341); security.yml's weekly cron is its
+//   `schedule`;
 // - a job of any `.github/workflows/*.yml` has neither its state in a
 //   pipeline nor a recorded reason (JOBS below), or JOBS names a job that
 //   no workflow has;
@@ -63,8 +62,8 @@ const JOBS = {
 };
 
 const TRIGGERS = {
-  [CI]: ["lane.landed: {}", "cut.taken: {}", "manual: {}"],
-  [SECURITY]: ["lane.landed: {}", "schedule: { cron: '0 6 * * 1' }"],
+  [CI]: ["cut.prepared: {}", "manual: {}"],
+  [SECURITY]: ["cut.prepared: {}", "manual: {}", "schedule: { cron: '0 6 * * 1' }"],
 };
 
 const pipeline = (name) => `.carbon/pipelines/${name}.yaml`;
