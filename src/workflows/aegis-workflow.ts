@@ -2851,12 +2851,18 @@ async function executeState(
       const childMode = state.subworkflow_mode ?? "blocking";
       // aegis-architecture ITEM-311: the child's result goes under a key
       // update_blackboard may write, never a reserved key, a mount key or a
-      // state's name, and that is refused before the child starts.
+      // state's name, and that is refused before the child starts. Only a
+      // child that is waited for has a result, and a visit made on an older
+      // worker has its child in its history, so it is repeated as it was.
       const resultKey = state.subworkflow_result_key ?? `${stateName}_result`;
-      if (
+      const reserved =
         RESERVED_BLACKBOARD_KEYS.has(resultKey) ||
         drivesAMount(resultKey) ||
-        stateNames.includes(resultKey)
+        stateNames.includes(resultKey);
+      if (
+        childMode === "blocking" &&
+        reserved &&
+        visitTakes("subworkflow-result-key", stateName, visit)
       ) {
         throw new Error(
           `Subworkflow state '${stateName}' cannot write its result to the reserved key '${resultKey}'.`,

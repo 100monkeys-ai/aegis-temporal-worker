@@ -11,7 +11,9 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("./logger.js", () => ({ logger: mocks.logger }));
-vi.mock("./config.js", () => ({ config: {} }));
+vi.mock("./config.js", () => ({
+  config: { temporal: {}, grpc: {}, http: {}, worker: {} },
+}));
 vi.mock("./database.js", () => ({
   database: { connect: vi.fn(), disconnect: vi.fn() },
 }));

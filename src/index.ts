@@ -41,7 +41,36 @@ process.on("uncaughtExceptionMonitor", (error, origin) => {
 
 async function main() {
   logger.info("Starting AEGIS Temporal Worker...");
-  logger.info({ config }, "Configuration loaded");
+  // Named fields only: a field added to the configuration, or to a group of
+  // it, is logged once it is named here.
+  const { temporal, grpc, http, worker } = config;
+  logger.info(
+    {
+      temporal: {
+        address: temporal.address,
+        namespace: temporal.namespace,
+        taskQueue: temporal.taskQueue,
+        nodeId: temporal.nodeId,
+        imageBuildsTenant: temporal.imageBuildsTenant,
+      },
+      grpc: {
+        runtimeUrl: grpc.runtimeUrl,
+        keepaliveTimeMs: grpc.keepaliveTimeMs,
+        keepaliveTimeoutMs: grpc.keepaliveTimeoutMs,
+        maxReconnectBackoffMs: grpc.maxReconnectBackoffMs,
+        dnsMinTimeBetweenResolutionsMs: grpc.dnsMinTimeBetweenResolutionsMs,
+        connectTimeoutMs: grpc.connectTimeoutMs,
+      },
+      http: { port: http.port, host: http.host },
+      worker: {
+        maxConcurrentActivityTaskExecutions:
+          worker.maxConcurrentActivityTaskExecutions,
+        maxConcurrentWorkflowTaskExecutions:
+          worker.maxConcurrentWorkflowTaskExecutions,
+      },
+    },
+    "Configuration loaded",
+  );
 
   try {
     // Start Prometheus metrics listener on its own port (9094) — separate

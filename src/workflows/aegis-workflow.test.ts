@@ -110,6 +110,7 @@ const { historyModel } = vi.hoisted(() => ({
 const { groupMocks } = vi.hoisted(() => ({
   groupMocks: {
     startChild: vi.fn(),
+    executeChild: vi.fn(),
     externalSignal: vi.fn(),
   },
 }));
@@ -140,6 +141,8 @@ vi.mock("@temporalio/workflow", () => ({
   setHandler: vi.fn(),
   defineSignal: vi.fn((name: string) => ({ signal: name })),
   startChild: groupMocks.startChild,
+  executeChild: groupMocks.executeChild,
+  uuid4: () => "child-1",
   getExternalWorkflowHandle: vi.fn((id: string) => ({
     signal: (signal: unknown, ...args: unknown[]) =>
       groupMocks.externalSignal(id, signal, ...args),
@@ -5431,6 +5434,63 @@ describe("an Action state runs the workflow's own operation", () => {
       );
     },
   );
+
+  // aegis-architecture ITEM-311: a visit made on an older worker has its
+  // child in its history, so it is repeated as it was.
+  it("a Subworkflow state an older worker already passed keeps its result key", async () => {
+    patchModel.passedBefore.add("subworkflow-result-key:CHILD:1");
+    groupMocks.executeChild.mockReset();
+    groupMocks.executeChild.mockResolvedValue({ status: "completed" });
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          CHILD: {
+            kind: "Subworkflow",
+            subworkflow_id: "child-workflow",
+            subworkflow_result_key: "human",
+            transitions: [],
+          },
+        },
+        "CHILD",
+      ),
+    );
+
+    try {
+      const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe("completed");
+      expect(groupMocks.executeChild).toHaveBeenCalledTimes(1);
+    } finally {
+      patchModel.passedBefore.clear();
+    }
+  });
+
+  // A child that is not waited for has no result, so no key is written.
+  it("a Subworkflow state that does not wait for its child is not held to a result key", async () => {
+    groupMocks.startChild.mockReset();
+    groupMocks.startChild.mockResolvedValue(undefined);
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          CHILD: {
+            kind: "Subworkflow",
+            subworkflow_id: "child-workflow",
+            subworkflow_mode: "fire_and_forget",
+            subworkflow_result_key: "human",
+            transitions: [],
+          },
+        },
+        "CHILD",
+      ),
+    );
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe("completed");
+    expect(groupMocks.startChild).toHaveBeenCalledTimes(1);
+  });
 
   // AEGIS ITEM-176: the orchestrator takes a workspace's storage path from
   // its volume record, so an Agent state never sends one, whatever the run's

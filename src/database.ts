@@ -52,8 +52,13 @@ export class Database {
       keepAlive: true,
     });
 
+    // By message and code: the driver sets the connection's client on the
+    // error, which is more than the line needs.
     this.pool.on("error", (err) => {
-      logger.error({ err }, "Unexpected database error");
+      logger.error(
+        { message: err.message, code: (err as { code?: unknown }).code },
+        "Unexpected database error",
+      );
     });
   }
 
