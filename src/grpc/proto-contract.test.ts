@@ -92,6 +92,40 @@ describe("aegis.runtime.v1 wire contract", () => {
     expect(decoded.workflow_execution_id).toBeUndefined();
   });
 
+  it("round-trips an ExecuteContainerRunRequest with the step's user and read-only root", () => {
+    const method = runtimeService.ExecuteContainerRun;
+    const request = {
+      execution_id: "exec-1",
+      name: "EXECUTE_CODE",
+      image: "python:3.11-slim",
+      command: ["python", "/workspace/solution.py"],
+      state_name: "EXECUTE_CODE",
+      run_as_user: "65534:65534",
+      read_only_root_filesystem: true,
+    };
+
+    const decoded = method.requestDeserialize(
+      method.requestSerialize(request),
+    ) as Record<string, unknown>;
+
+    expect(decoded).toMatchObject(request);
+  });
+
+  it("reads an ExecuteContainerRunRequest that names neither as the image's own user and a writable root", () => {
+    const method = runtimeService.ExecuteContainerRun;
+    const decoded = method.requestDeserialize(
+      method.requestSerialize({
+        execution_id: "exec-1",
+        name: "BUILD",
+        image: "node:22",
+        state_name: "BUILD",
+      }),
+    ) as Record<string, unknown>;
+
+    expect(decoded.run_as_user).toBe("");
+    expect(decoded.read_only_root_filesystem).toBe(false);
+  });
+
   it("round-trips a RunImageGenerateRequest with every optional argument, count an integer", () => {
     const method = runtimeService.RunImageGenerate;
     const request = {

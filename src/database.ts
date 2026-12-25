@@ -26,15 +26,30 @@ export class WorkflowTenantConflictError extends Error {
   }
 }
 
+/** How long a query waits for a connection. */
+export const CONNECTION_TIMEOUT_MS = 10_000;
+
+/**
+ * How long a query waits for its answer. With the wait for a connection it
+ * stays under the 30 s aegis-core waits for a registration, so the core is
+ * answered why it failed (zaru ITEM-1793). The driver enforces it, not
+ * PostgreSQL: a dead connection carries no `statement_timeout` back, and
+ * PgBouncer refuses one set at startup. The pool drops a connection whose
+ * query ran out of time.
+ */
+export const QUERY_TIMEOUT_MS = 15_000;
+
 export class Database {
   private pool: pkg.Pool;
 
-  constructor() {
+  constructor({ queryTimeoutMs = QUERY_TIMEOUT_MS } = {}) {
     this.pool = new Pool({
       connectionString: config.database.url,
       max: 20,
       idleTimeoutMillis: 0,
-      connectionTimeoutMillis: 10000,
+      connectionTimeoutMillis: CONNECTION_TIMEOUT_MS,
+      query_timeout: queryTimeoutMs,
+      keepAlive: true,
     });
 
     this.pool.on("error", (err) => {

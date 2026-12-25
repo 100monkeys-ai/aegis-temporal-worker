@@ -54,6 +54,9 @@ import {
   advertiseNodeTaskQueue,
   advertisedNodeTaskQueue,
 } from "./placement.js";
+import { NativeConnection } from "@temporalio/worker";
+import { startPlatform } from "./platform/client.js";
+import { START_RETRY_MS, startupView } from "./startup.js";
 import { startWorker } from "./worker.js";
 
 /** The options of each worker started, in order. */
@@ -127,6 +130,38 @@ describe("startWorker", () => {
     await startWorker();
 
     expect(started()).toHaveLength(2);
+  });
+
+  // zaru ITEM-1866: each used to end the process at its first failure.
+  it("waits for its certificate, then for Temporal, and is ready only once it can take work", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(startPlatform).mockRejectedValueOnce(new Error("ENOENT"));
+      vi.mocked(NativeConnection.connect).mockRejectedValueOnce(
+        new Error("connection refused"),
+      );
+
+      const starting = startWorker();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(startupView()).toEqual({
+        ready: false,
+        waiting_for: "its platform certificate",
+      });
+      expect(createWorker).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(START_RETRY_MS);
+      expect(startupView()).toEqual({
+        ready: false,
+        waiting_for: "Temporal at aegis-temporal:7233",
+      });
+
+      await vi.advanceTimersByTimeAsync(START_RETRY_MS);
+      await starting;
+      expect(createWorker).toHaveBeenCalled();
+      expect(startupView()).toEqual({ ready: true });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("does not start as a build host whose node is not named", async () => {

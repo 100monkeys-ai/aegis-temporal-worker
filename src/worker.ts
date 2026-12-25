@@ -10,6 +10,7 @@ import * as activitiesModule from "./activities/index.js";
 import { instrumentActivity } from "./observability/metrics.js";
 import { platformConfigFromEnv } from "./platform/config.js";
 import { startPlatform } from "./platform/client.js";
+import { markReady, waitFor } from "./startup.js";
 import {
   advertiseNodeTaskQueue,
   imageBuildTaskQueue,
@@ -56,16 +57,17 @@ export async function startWorker(): Promise<void> {
     // The platform certificate first: a worker that cannot publish a run's
     // events to the orchestrator takes no task (AEGIS ADR-170, ADR-171).
     const platform = platformConfigFromEnv();
-    await startPlatform(platform);
+    await waitFor("its platform certificate", () => startPlatform(platform));
     logger.info(
       { url: platform.url, certificates: platform.certificates.mode },
       "Platform client ready",
     );
 
     // Connect to Temporal Server
-    const connection = await NativeConnection.connect({
-      address: config.temporal.address,
-    });
+    const connection = await waitFor(
+      `Temporal at ${config.temporal.address}`,
+      () => NativeConnection.connect({ address: config.temporal.address }),
+    );
 
     logger.info(
       { address: config.temporal.address },
@@ -141,6 +143,7 @@ export async function startWorker(): Promise<void> {
     }
 
     // Start worker
+    markReady();
     await Promise.all([
       worker.run(),
       ...(nodeWorker ? [nodeWorker.run()] : []),

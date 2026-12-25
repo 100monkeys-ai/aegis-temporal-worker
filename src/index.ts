@@ -7,6 +7,7 @@ import { logger } from "./logger.js";
 import { config } from "./config.js";
 import { database } from "./database.js";
 import { startServer } from "./server.js";
+import { waitFor } from "./startup.js";
 import { startWorker } from "./worker.js";
 import { startMetricsServer } from "./observability/metrics.js";
 
@@ -43,15 +44,15 @@ async function main() {
   logger.info({ config }, "Configuration loaded");
 
   try {
-    // Connect to database
-    await database.connect();
-
     // Start Prometheus metrics listener on its own port (9094) — separate
     // from the workflow registration API.
     startMetricsServer();
 
-    // Start HTTP server for workflow registration
+    // Start HTTP server for workflow registration. Both listeners open before
+    // anything is waited for, so /health says what the start waits on.
     startServer();
+
+    await waitFor("the database", () => database.connect());
 
     // Start Temporal worker for workflow execution
     await startWorker();
@@ -71,7 +72,7 @@ async function main() {
       process.exit(0);
     });
   } catch (error) {
-    logger.error({ error }, "Failed to start AEGIS Temporal Worker");
+    logger.error({ err: error }, "Failed to start AEGIS Temporal Worker");
     process.exit(1);
   }
 }

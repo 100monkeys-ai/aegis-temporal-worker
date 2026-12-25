@@ -11,6 +11,7 @@ import express, {
 import { config } from "./config.js";
 import { logger } from "./logger.js";
 import { database, WorkflowTenantConflictError } from "./database.js";
+import { startupView } from "./startup.js";
 import type { TemporalWorkflowDefinition } from "./types.js";
 import { customExpressionErrors } from "./workflows/custom-expression.js";
 
@@ -44,9 +45,14 @@ export function isWorkflowDefinitionRegistrationPayload(
   );
 }
 
-// Health check endpoint
+// Health check endpoint: 503 until the worker can take work.
 app.get("/health", (_req: Request, res: Response) => {
-  res.json({ status: "healthy", timestamp: new Date().toISOString() });
+  const { ready, waiting_for } = startupView();
+  res.status(ready ? 200 : 503).json({
+    status: ready ? "healthy" : "starting",
+    ...(waiting_for ? { waiting_for } : {}),
+    timestamp: new Date().toISOString(),
+  });
 });
 
 // Register workflow endpoint

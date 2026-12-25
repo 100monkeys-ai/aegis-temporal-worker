@@ -15,9 +15,9 @@ on:
         type: boolean
         default: false
 
+# Write access is granted job by job, below.
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 jobs:
   verify:
@@ -28,6 +28,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
+          persist-credentials: false
 
       - name: Set up Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -51,35 +52,38 @@ jobs:
     name: Publish @100monkeys-ai/aegis-temporal-worker
     needs: verify
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
+          persist-credentials: false
 
+      # This job restores no cache and runs no install or lifecycle script:
+      # the registry token is given to the publish step alone.
       - name: Set up Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: ".nvmrc"
           registry-url: "https://npm.pkg.github.com"
           scope: "@100monkeys-ai"
-          cache: "npm"
 
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       - name: Build
         run: npm run build
 
+      - name: Publish package (dry run)
+        if: github.event.inputs.dry_run == 'true'
+        run: npm publish --ignore-scripts --dry-run --tag beta
+
       - name: Publish package
-        run: |
-          if [ "${{ github.event.inputs.dry_run }}" == "true" ]; then
-            echo "🔍 DRY RUN: Would publish @100monkeys-ai/aegis-temporal-worker"
-            npm publish --dry-run --tag beta
-          else
-            echo "📦 Publishing @100monkeys-ai/aegis-temporal-worker to GitHub Packages..."
-            npm publish --tag beta
-          fi
+        if: github.event.inputs.dry_run != 'true'
+        run: npm publish --ignore-scripts --tag beta
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -88,9 +92,13 @@ jobs:
     needs: publish
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Get version
         id: version

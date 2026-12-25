@@ -21,6 +21,7 @@ import {
   Gauge,
 } from "prom-client";
 import { logger } from "../logger.js";
+import { startupView } from "../startup.js";
 
 /** Singleton registry for all temporal-worker metrics. */
 export const register = new Registry();
@@ -61,6 +62,19 @@ export const pollsTotal = new Counter({
   help: "Total number of Temporal task-queue polls, by queue and result.",
   labelNames: ["queue", "result"] as const,
   registers: [register],
+});
+
+/**
+ * Whether the worker takes work. This listener opens before the worker is
+ * ready, so an answered scrape alone does not say so.
+ */
+export const workerReady = new Gauge({
+  name: "aegis_temporal_worker_ready",
+  help: "1 once the worker polls its task queues, 0 while it waits to start.",
+  registers: [register],
+  collect() {
+    this.set(startupView().ready ? 1 : 0);
+  },
 });
 
 /**

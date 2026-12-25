@@ -31,6 +31,13 @@ const env = vi.hoisted(() => {
   process.env.AEGIS_EXECUTION_FALLBACK_IDLE_MS = "10";
   process.env.AEGIS_EXECUTION_FALLBACK_POLL_MS = "10";
   process.env.AEGIS_EXECUTION_FALLBACK_MAX_RETRIES = "2";
+  // grpc-js sends a call through the proxy its environment names, and every
+  // AEGIS step's environment names one (AEGIS ADR-169 D9). Nothing listens on
+  // this one, so a call that takes it fails (zaru ITEM-1685).
+  process.env.grpc_proxy = "http://127.0.0.1:9";
+  // This file's servers are on loopback, under addresses and names it resolves
+  // itself, which no proxy can reach.
+  process.env.no_grpc_proxy = "127.0.0.1,.aegis.test";
   return {};
 });
 void env;

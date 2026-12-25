@@ -47,7 +47,9 @@ const JOBS = {
   },
   "security.yml": {
     "npm-audit": [SECURITY, "NPM_AUDIT"],
-    codeql: "CodeQL is GitHub's own analyzer and has no Carbon step yet (zaru ITEM-719)",
+  },
+  "codeql.yml": {
+    codeql: "the licence of CodeQL allows it in a pipeline only for open source hosted on GitHub.com; it scans each cut on the mirror, after the cutover too (ADR-0229 D1.6, zaru ITEM-719)",
   },
   "docker-publish.yml": {
     "build-and-push": "publishes the image to ghcr.io: stays on GitHub until the cutover (ADR-0229 D2)",
@@ -118,6 +120,38 @@ for (const name of [CI, SECURITY]) {
     assert.deepEqual(on, TRIGGERS[name]);
   });
 }
+
+// Without it a job gets whatever the repository's or organisation's default
+// gives, which a setting can widen without a change here.
+test("every GitHub job says what its token may do", () => {
+  for (const file of Object.keys(JOBS)) {
+    const text = lines(`.github/workflows/${file}`);
+    if (keys(text, 0, null).some(([k]) => k === "permissions")) continue;
+    for (const job of Object.keys(JOBS[file])) {
+      const own = keys(text, 4, new RegExp(`^  ${job}:\\s*$`)).map(([k]) => k);
+      assert.ok(own.includes("permissions"), `${file} ${job} names no permissions`);
+    }
+  }
+});
+
+// The cutover removes the workflows whose jobs run on Carbon. CodeQL has no
+// such job, so it needs a file of its own that starts by itself. Removing that
+// file fails here, so the scan cannot end unnoticed.
+test("CodeQL stays on GitHub, in a workflow that needs no other", () => {
+  const file = ".github/workflows/codeql.yml";
+  const text = lines(file);
+  const names = (indent, start) => keys(text, indent, start).map(([k]) => k);
+  assert.deepEqual(names(2, /^on:\s*$/).sort(), ["pull_request", "push", "schedule"]);
+  assert.deepEqual(keys(text, 4, /^  push:\s*$/), [["branches", "[main]"]]);
+  assert.deepEqual(names(2, /^jobs:\s*$/), ["codeql"]);
+  assert.deepEqual(names(4, /^  codeql:\s*$/).sort(), ["name", "permissions", "runs-on", "steps"]);
+  assert.match(read(file), /^      security-events: write$/m);
+  assert.deepEqual(
+    [...read(file).matchAll(/uses: ([^@\s]+)@/g)].map((m) => m[1]),
+    ["actions/checkout", "github/codeql-action/init", "github/codeql-action/analyze"],
+  );
+  assert.match(read(file), /^          languages: "javascript-typescript,actions"$/m);
+});
 
 test("every GitHub job has its state in a pipeline or a recorded reason", () => {
   const workflows = readdirSync(join(root, ".github/workflows"))

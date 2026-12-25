@@ -1,12 +1,20 @@
 /**
  * Where a state's activities run (AEGIS ADR-174 D6). An image built with no
  * publish binding stays in its build host's store, named `sha256:<id>`, and
- * the run's later states that use it run on that host. The ImageBuild state's
- * output keeps the task queue only that host's worker polls (`task_queue`); a
- * later state that names the image in a step's image, a service's image or a
- * build argument is sent to that queue, with its services.
+ * the run's later states that use it run on that host. The run records each
+ * image its own ImageBuild states built, with the task queue only that host's
+ * worker polls ([`recordBuiltImage`]); a later state that names one in a
+ * step's image, a service's image or a build argument is sent to that queue,
+ * with its services.
+ *
+ * The record is the run's own and is never on the blackboard (aegis-architecture
+ * ITEM-285): the blackboard is seeded from the workflow's `context` and the
+ * caller's overrides, so a `task_queue` read from it would let a run send its
+ * steps to any node, another tenant's build host among them (DEC-174
+ * CLAUSE-1003). The ImageBuild state's output still shows `task_queue`, for
+ * the reader only.
  */
-import type { Blackboard, WorkflowState } from "../types.js";
+import type { WorkflowState } from "../types.js";
 
 /**
  * The run's build host, once one has taken its builds: the queue only that
@@ -15,6 +23,21 @@ import type { Blackboard, WorkflowState } from "../types.js";
  */
 export interface RunBuildHost {
   task_queue?: string;
+  /**
+   * Each unpushed image this run's own ImageBuild states built, with its
+   * build host's queue: the only record a state is routed on.
+   */
+  images?: Record<string, string>;
+}
+
+/** Record an unpushed image the run's own ImageBuild state built on `queue`. */
+export function recordBuiltImage(
+  buildHost: RunBuildHost,
+  image: string,
+  queue: string,
+): void {
+  if (!image.startsWith("sha256:") || queue === "") return;
+  buildHost.images = { ...(buildHost.images ?? {}), [image]: queue };
 }
 
 /**
@@ -43,25 +66,9 @@ export function wasNeverTaken(error: unknown): boolean {
   return false;
 }
 
-/** Each unpushed image on the blackboard, with its build host's queue. */
-export function unpushedImageQueues(
-  blackboard: Blackboard,
-): Map<string, string> {
-  const queues = new Map<string, string>();
-  for (const value of Object.values(blackboard)) {
-    const output = (value as { output?: unknown } | null | undefined)?.output;
-    if (!output || typeof output !== "object") continue;
-    const { image, task_queue } = output as Record<string, unknown>;
-    if (
-      typeof image === "string" &&
-      image.startsWith("sha256:") &&
-      typeof task_queue === "string" &&
-      task_queue !== ""
-    ) {
-      queues.set(image, task_queue);
-    }
-  }
-  return queues;
+/** Each unpushed image the run itself built, with its build host's queue. */
+export function builtImageQueues(buildHost: RunBuildHost): Map<string, string> {
+  return new Map(Object.entries(buildHost.images ?? {}));
 }
 
 /** What a state sends that can name an image, rendered. */

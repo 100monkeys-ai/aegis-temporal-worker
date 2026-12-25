@@ -37,8 +37,9 @@ import { customTransitionTemplate } from "./custom-expression.js";
 import {
   buildHostQueue,
   buildHostWaitSeconds,
+  builtImageQueues,
+  recordBuiltImage,
   stateImageTexts,
-  unpushedImageQueues,
   wasNeverTaken,
 } from "./build-host.js";
 import type { RunBuildHost } from "./build-host.js";
@@ -1039,6 +1040,9 @@ async function runImageBuildStep(
     // run's later states that use it are sent to that host's queue.
     if (answer.task_queue && answer.image.startsWith("sha256:")) {
       output.task_queue = answer.task_queue;
+      // The routing reads only this record, never the blackboard
+      // (aegis-architecture ITEM-285).
+      recordBuiltImage(buildHost, answer.image, answer.task_queue);
     }
     return { status: "success", exit_code: 0, output };
   }
@@ -1805,7 +1809,7 @@ async function runAegisWorkflow(
               stateImageTexts(state, (text) =>
                 renderTemplate(text, blackboard),
               ),
-              unpushedImageQueues(blackboard),
+              builtImageQueues(buildHost),
             );
             return await runWithinStateTimeout(state, stateName, (bound) => {
               const start = (taskQueue?: string) =>
@@ -1935,7 +1939,10 @@ async function runAegisWorkflow(
           return { kind: "ended", state: null, output: stateOutput };
         }
       } catch (error) {
-        const errMsg = error instanceof Error ? error.message : String(error);
+        // An activity's failure reaches here as "Activity task failed" with
+        // the activity's own error as its cause. The run's error is that
+        // cause: the orchestrator's sentence for a step it refused.
+        const errMsg = innermostMessage(error);
         return {
           kind: "failed",
           state: stateName,
@@ -2842,6 +2849,19 @@ async function executeState(
         );
       }
       const childMode = state.subworkflow_mode ?? "blocking";
+      // aegis-architecture ITEM-311: the child's result goes under a key
+      // update_blackboard may write, never a reserved key, a mount key or a
+      // state's name, and that is refused before the child starts.
+      const resultKey = state.subworkflow_result_key ?? `${stateName}_result`;
+      if (
+        RESERVED_BLACKBOARD_KEYS.has(resultKey) ||
+        drivesAMount(resultKey) ||
+        stateNames.includes(resultKey)
+      ) {
+        throw new Error(
+          `Subworkflow state '${stateName}' cannot write its result to the reserved key '${resultKey}'.`,
+        );
+      }
 
       // Evaluate input template if provided
       let childInput: Record<string, any> = {};
@@ -2894,7 +2914,6 @@ async function executeState(
         }
 
         // Write result to parent blackboard under result_key
-        const resultKey = state.subworkflow_result_key ?? `${stateName}_result`;
         blackboard[resultKey] = childResult;
 
         await emit("SubworkflowCompleted", {

@@ -151,7 +151,11 @@ Remove a workflow definition.
 
 ### `GET /health`
 
-Health check. Returns `{ "status": "healthy", "timestamp": "..." }`.
+Health check. Returns 200 and `{ "status": "healthy", "timestamp": "..." }` once
+the worker takes work. Until then it returns 503 and `"status": "starting"`,
+with `waiting_for` naming what the start waits on: the database, the platform
+certificate or Temporal. The worker waits up to 5 minutes for each, then exits
+with the reason.
 
 ## Project Structure
 

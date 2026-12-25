@@ -3362,6 +3362,38 @@ describe("max_state_visits and max_total_transitions", () => {
     expect(failed).toHaveLength(1);
     expect(failed[0].error).toBe("command crashed");
   });
+
+  it("ends a run with the orchestrator's sentence when it refuses a container step", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          A: {
+            kind: "ContainerRun",
+            container_run_name: "migrate",
+            container_run_image: "postgres:16",
+            container_run_command: ["psql"],
+            transitions: [],
+          },
+        },
+        "A",
+      ),
+    );
+    // The shape Temporal gives the workflow: an ActivityFailure whose cause
+    // is the activity's own ApplicationFailure, with the refusal's sentence.
+    const refusal =
+      "egress rule db.example.com:5432 is outside security context zaru-free's network ceiling: no rule of its max_egress admits it";
+    activityMocks.executeContainerRunActivity.mockRejectedValue(
+      new Error("Activity task failed", { cause: new Error(refusal) }),
+    );
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("failed");
+    expect(result.error).toBe(refusal);
+    const failed = failedEvents();
+    expect(failed).toHaveLength(1);
+    expect(failed[0].error).toBe(refusal);
+  });
 });
 
 describe("ADR-113 attachment hydration", () => {
@@ -5362,6 +5394,41 @@ describe("an Action state runs the workflow's own operation", () => {
       expect(activityMocks.executeAgentActivity).not.toHaveBeenCalled();
       expect(result.blackboard?.mailbox).toBeUndefined();
       expect(result.blackboard?.SEED).toBeUndefined();
+    },
+  );
+
+  // aegis-architecture ITEM-311: a Subworkflow state's result key is held
+  // to the keys update_blackboard refuses, before its child starts.
+  it.each([
+    "tenant_id",
+    "human",
+    "repository",
+    "intent",
+    "data_volume_id",
+    "CHILD",
+  ])(
+    "a Subworkflow state refuses the reserved result key '%s' before its child starts",
+    async (key) => {
+      activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+        baseDefinition(
+          {
+            CHILD: {
+              kind: "Subworkflow",
+              subworkflow_id: "child-workflow",
+              subworkflow_result_key: key,
+              transitions: [],
+            },
+          },
+          "CHILD",
+        ),
+      );
+
+      const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+      expect(result.status).toBe("failed");
+      expect(result.error).toBe(
+        `Subworkflow state 'CHILD' cannot write its result to the reserved key '${key}'.`,
+      );
     },
   );
 
@@ -7960,6 +8027,73 @@ describe("an unpushed image's later states run on its build host", () => {
     expect(result.blackboard?.why).toBe(
       "image build: no build host of tenant t-1 took the build within 270 s",
     );
+  });
+
+  // aegis-architecture ITEM-285: an unpushed image routes a state only when
+  // the run's own image.build built it. A `task_queue` written into the
+  // blackboard by the workflow's context or the caller's overrides routes
+  // nothing, or a run could send its steps to any node, another tenant's build
+  // host among them (DEC-174 CLAUSE-1003).
+  const forged = {
+    pin: { output: { image: local("f"), task_queue: queueOf("victim") } },
+  };
+
+  it("does not route a ContainerRun or its services on a task_queue forged in the workflow's context", async () => {
+    const definition = baseDefinition(
+      {
+        TEST: test(
+          `docker.io/library/rust@${local("f")}`,
+          `docker.io/library/postgres@${local("f")}`,
+        ),
+      },
+      "TEST",
+    );
+    definition.context = forged;
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(definition);
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("completed");
+    expect(queuesOf("startStateServicesActivity")).toEqual([undefined]);
+    expect(queuesOf("executeContainerRunActivity")).toEqual([undefined]);
+  });
+
+  it("does not route a ContainerRun on a task_queue forged in the caller's blackboard overrides", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        { TEST: test(`docker.io/library/rust@${local("f")}`, "postgres:16") },
+        "TEST",
+      ),
+    );
+
+    const result = await aegis_workflow({
+      workflow_id: "wf-1",
+      input: {},
+      blackboard: forged,
+    });
+
+    expect(result.status).toBe("completed");
+    expect(queuesOf("executeContainerRunActivity")).toEqual([undefined]);
+  });
+
+  it("sends an image.build that names a forged image to the run's own build host", async () => {
+    activityMocks.runImageBuildActivity.mockResolvedValue(
+      built(local("c"), "node-1", { task_queue: queueOf("node-1") }),
+    );
+    const definition = baseDefinition(
+      {
+        PGBOUNCER_IMAGE: build("TEST", { BASE: `x@${local("f")}` }),
+        TEST: test("rust:1", "postgres:16"),
+      },
+      "PGBOUNCER_IMAGE",
+    );
+    definition.context = forged;
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(definition);
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("completed");
+    expect(queuesOf("runImageBuildActivity")).toEqual([queueOf("node-1")]);
   });
 
   it("keeps the run's own queue for a state that uses a pushed image", async () => {
