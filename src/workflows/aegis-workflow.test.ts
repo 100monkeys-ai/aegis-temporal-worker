@@ -8030,15 +8030,13 @@ describe("an unpushed image's later states run on its build host", () => {
   });
 
   // aegis-architecture ITEM-285: an unpushed image routes a state only when
-  // the run's own image.build built it. A `task_queue` written into the
-  // blackboard by the workflow's context or the caller's overrides routes
-  // nothing, or a run could send its steps to any node, another tenant's build
-  // host among them (DEC-174 CLAUSE-1003).
-  const forged = {
-    pin: { output: { image: local("f"), task_queue: queueOf("victim") } },
+  // the run's own image.build built it, by the run's own record of its builds
+  // (DEC-174 CLAUSE-1003).
+  const unrecorded = {
+    pin: { output: { image: local("f"), task_queue: queueOf("node-9") } },
   };
 
-  it("does not route a ContainerRun or its services on a task_queue forged in the workflow's context", async () => {
+  it("routes a ContainerRun and its services by the run's record, not by the workflow's context", async () => {
     const definition = baseDefinition(
       {
         TEST: test(
@@ -8048,7 +8046,7 @@ describe("an unpushed image's later states run on its build host", () => {
       },
       "TEST",
     );
-    definition.context = forged;
+    definition.context = unrecorded;
     activityMocks.fetchWorkflowDefinition.mockResolvedValue(definition);
 
     const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
@@ -8058,7 +8056,7 @@ describe("an unpushed image's later states run on its build host", () => {
     expect(queuesOf("executeContainerRunActivity")).toEqual([undefined]);
   });
 
-  it("does not route a ContainerRun on a task_queue forged in the caller's blackboard overrides", async () => {
+  it("routes a ContainerRun by the run's record, not by the blackboard overrides", async () => {
     activityMocks.fetchWorkflowDefinition.mockResolvedValue(
       baseDefinition(
         { TEST: test(`docker.io/library/rust@${local("f")}`, "postgres:16") },
@@ -8069,14 +8067,14 @@ describe("an unpushed image's later states run on its build host", () => {
     const result = await aegis_workflow({
       workflow_id: "wf-1",
       input: {},
-      blackboard: forged,
+      blackboard: unrecorded,
     });
 
     expect(result.status).toBe("completed");
     expect(queuesOf("executeContainerRunActivity")).toEqual([undefined]);
   });
 
-  it("sends an image.build that names a forged image to the run's own build host", async () => {
+  it("sends an image.build that names an image of no record to the run's own build host", async () => {
     activityMocks.runImageBuildActivity.mockResolvedValue(
       built(local("c"), "node-1", { task_queue: queueOf("node-1") }),
     );
@@ -8087,7 +8085,7 @@ describe("an unpushed image's later states run on its build host", () => {
       },
       "PGBOUNCER_IMAGE",
     );
-    definition.context = forged;
+    definition.context = unrecorded;
     activityMocks.fetchWorkflowDefinition.mockResolvedValue(definition);
 
     const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });

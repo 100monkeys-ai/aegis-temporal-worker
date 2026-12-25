@@ -8,11 +8,8 @@
  * with its services.
  *
  * The record is the run's own and is never on the blackboard (aegis-architecture
- * ITEM-285): the blackboard is seeded from the workflow's `context` and the
- * caller's overrides, so a `task_queue` read from it would let a run send its
- * steps to any node, another tenant's build host among them (DEC-174
- * CLAUSE-1003). The ImageBuild state's output still shows `task_queue`, for
- * the reader only.
+ * ITEM-285, DEC-174 CLAUSE-1003). The ImageBuild state's output still shows
+ * `task_queue`, for the reader only.
  */
 import type { WorkflowState } from "../types.js";
 
