@@ -153,6 +153,18 @@ test("CodeQL stays on GitHub, in a workflow that needs no other", () => {
   assert.match(read(file), /^          languages: "javascript-typescript,actions"$/m);
 });
 
+// They share one large server with the other trees' runs (zaru ITEM-1341).
+test(`${CI}: of every two steps, one waits for the other`, () => {
+  const needs = (state) =>
+    (stateText(CI, state).match(/^ {8}needs: \[(.*)\]$/m)?.[1] ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+  const before = (state, seen = new Set()) => {
+    for (const need of needs(state)) if (!seen.has(need)) before(need, seen.add(need));
+    return seen;
+  };
+  const waited = states(CI).map((state) => before(state).size);
+  assert.deepEqual(waited.sort((a, b) => a - b), waited.map((_, i) => i));
+});
+
 test("every GitHub job has its state in a pipeline or a recorded reason", () => {
   const workflows = readdirSync(join(root, ".github/workflows"))
     .filter((f) => /\.ya?ml$/.test(f))

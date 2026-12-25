@@ -63,9 +63,11 @@ spec:
   spec:
     initial_state: START
     states:
-      # Every job needs START, as every GitHub job starts from the event: the
-      # initial state cannot declare needs (AEGIS ADR-015, Update of
-      # 2026-12-19), and a needs state starts once START has ended.
+      # The steps run one after another, the short ones first: they share one
+      # large server with the other trees' runs, and steps that start together
+      # ask for more than it lends (zaru ITEM-1341, ITEM-1939). A failed step
+      # holds back the ones after it. The initial state cannot declare needs
+      # (AEGIS ADR-015, Update of 2026-12-19).
       START:
         kind: Action
         action: update_blackboard
@@ -81,7 +83,7 @@ spec:
       LINT_AND_BUILD:
         kind: ContainerRun
         name: Lint & Build
-        needs: [START]
+        needs: [PIPELINES]
         image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/node:24-slim@sha256:c86ecead9e55a5210ac1727de38a4ca840bf03dcaf34dc9749addbf383b1920c
         shell: true
         command:
@@ -117,7 +119,7 @@ spec:
       TEST:
         kind: ContainerRun
         name: Test
-        needs: [START]
+        needs: [LINT_AND_BUILD]
         image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/node:24-slim@sha256:c86ecead9e55a5210ac1727de38a4ca840bf03dcaf34dc9749addbf383b1920c
         shell: true
         command:
@@ -147,7 +149,7 @@ spec:
       IMAGE:
         kind: image.build
         name: The worker's image (Dockerfile)
-        needs: [START]
+        needs: [TEST]
         source: { tree: '{{input.carbon_pipeline.tree}}', revision: '{{input.carbon_pipeline.revision_id}}' }
         context: .
         file: Dockerfile
