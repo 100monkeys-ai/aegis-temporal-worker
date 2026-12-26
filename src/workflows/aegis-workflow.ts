@@ -43,7 +43,11 @@ import {
   wasNeverTaken,
 } from "./build-host.js";
 import type { RunBuildHost } from "./build-host.js";
-import { imageBuildTaskQueue } from "../placement.js";
+import {
+  imageBuildTaskQueue,
+  nodeOfTaskQueue,
+  nodeTaskQueue,
+} from "../placement.js";
 import {
   fitted,
   jsonBytes,
@@ -202,9 +206,16 @@ function containerRunActivities(boundSeconds: number, taskQueue?: string) {
     retry: {
       maximumAttempts: 3,
     },
-    ...(taskQueue ? { taskQueue } : {}),
+    // A node whose worker is gone would otherwise hold the state until its
+    // own timeout.
+    ...(taskQueue
+      ? { taskQueue, scheduleToStartTimeout: NODE_TAKES_WITHIN }
+      : {}),
   });
 }
+
+/** How long a node's worker has to take a step sent to that node. */
+const NODE_TAKES_WITHIN = "10 minutes";
 
 /**
  * The activity that removes a state's services: short, retried, and run even
@@ -1233,6 +1244,96 @@ async function enterEnvironment(
   }
 }
 
+/** Whether a state runs containers whose size decides where it runs. */
+function takesStepRoom(
+  state: WorkflowState,
+  stateName: string,
+  visit: number,
+): boolean {
+  return (
+    (state.kind === "ContainerRun" || state.kind === "ParallelContainerRun") &&
+    visitTakes("step-room", stateName, visit)
+  );
+}
+
+/** A state as its room on a server is taken and given back by. */
+function stepRoomOf(
+  stateName: string,
+  executionId: string,
+  blackboard: Blackboard,
+) {
+  const tenantId = (blackboard.tenant_id as string | undefined) || undefined;
+  return {
+    workflow_execution_id: executionId,
+    state_name: stateName,
+    ...(tenantId ? { tenant_id: tenantId } : {}),
+  };
+}
+
+/**
+ * Takes room for a container state on a server (AEGIS ADR-152, Update
+ * `steps-by-size-2026-12-23`), before the state's bound begins to run. The
+ * orchestrator answers each ask at once: the server the state runs on, how long
+ * to wait before asking again, or the refusal the state fails with. It ends the
+ * wait itself, after an hour. `imageQueue` is the queue of the one host whose
+ * unpushed image the state uses. With no server named, the state stays on the
+ * queue it would have had.
+ */
+async function takeStepRoom(
+  room: ReturnType<typeof stepRoomOf>,
+  imageQueue: string | undefined,
+): Promise<{ task_queue?: string; refused?: any }> {
+  const queue = workflowInfo().taskQueue;
+  const onlyNode = nodeOfTaskQueue(queue, imageQueue);
+  const { takeStepRoomActivity } = proxyActivities<typeof activities>({
+    startToCloseTimeout: "1 minute",
+    retry: { maximumAttempts: 10 },
+  });
+  for (;;) {
+    const answer = await takeStepRoomActivity({
+      ...room,
+      ...(onlyNode ? { only_node: onlyNode } : {}),
+    });
+    if (answer?.refused) {
+      return {
+        refused: {
+          status: "failed",
+          error: answer.refused,
+          output: { sentence: answer.refused },
+        },
+      };
+    }
+    if (!answer?.wait_seconds) {
+      return { task_queue: nodeTaskQueue(queue, answer?.node_id) };
+    }
+    await sleep(answer.wait_seconds * 1_000);
+  }
+}
+
+/**
+ * Gives a state's room back, also when the state was cancelled. The
+ * orchestrator counts nothing for a run that has ended, so a room that could
+ * not be given back fails no state.
+ */
+async function giveBackStepRoom(
+  room: ReturnType<typeof stepRoomOf>,
+): Promise<void> {
+  const { giveBackStepRoomActivity } = proxyActivities<typeof activities>({
+    startToCloseTimeout: "1 minute",
+    retry: { maximumAttempts: 5 },
+  });
+  try {
+    await CancellationScope.nonCancellable(() =>
+      giveBackStepRoomActivity(room),
+    );
+  } catch (error) {
+    workflow.log.warn("A container state's room was not given back", {
+      state_name: room.state_name,
+      error: innermostMessage(error),
+    });
+  }
+}
+
 /**
  * Whether a ContainerRun volume entry names the run's repository (`repository`
  * or `repository:<label>`). The orchestrator mounts it; the worker passes the
@@ -1469,7 +1570,10 @@ async function runAegisWorkflow(
   // 1. Fetch Definition, within the run's tenant (AEGIS ITEM-93): a child
   // run is started with its parent's tenant, so a Subworkflow reaches only
   // that tenant's workflows and global ones.
-  const definition = await fetchWorkflowDefinition(workflow_id, tenant_id ?? "");
+  const definition = await fetchWorkflowDefinition(
+    workflow_id,
+    tenant_id ?? "",
+  );
   workflowId = definition.workflow_id;
 
   // ADR-087: Resolve tenant_id early — needed for workspace provisioning
@@ -1799,18 +1903,34 @@ async function runAegisWorkflow(
           ) {
             throw new Error(groups.supersededReason ?? "superseded");
           }
+          const takesRoom = takesStepRoom(state, stateName, visit);
+          let givenNode: string | undefined;
           try {
             await emit("WorkflowStateEntered", { state_name: stateName });
             // AEGIS ADR-174 D6: a state that uses an unpushed image runs, with
-            // its services, on the host that built it. Any other state with
-            // services is kept on one node, asked for within its bound.
-            const imageQueue = buildHostQueue(
+            // its services, on the host that built it, so room is asked for
+            // there.
+            const buildQueue = buildHostQueue(
               stateName,
               stateImageTexts(state, (text) =>
                 renderTemplate(text, blackboard),
               ),
               builtImageQueues(buildHost),
             );
+            const given: { task_queue?: string; refused?: any } = takesRoom
+              ? await takeStepRoom(
+                  stepRoomOf(stateName, executionId, blackboard),
+                  buildQueue,
+                )
+              : {};
+            if (given.refused) return given.refused;
+            givenNode = nodeOfTaskQueue(
+              workflowInfo().taskQueue,
+              given.task_queue,
+            );
+            // Any other state with services is kept on one node, asked for
+            // within its bound, unless it was given a node with its room.
+            const stateQueue = given.task_queue ?? buildQueue;
             return await runWithinStateTimeout(state, stateName, (bound) => {
               const start = (taskQueue?: string) =>
                 withStateServices(
@@ -1840,14 +1960,26 @@ async function runAegisWorkflow(
               // Nothing is awaited unless a node is asked for: a wait here
               // would put the state's timer before its first activity, and
               // a run begun on an older worker holds them the other way.
-              const chosen = imageQueue
+              const chosen = stateQueue
                 ? undefined
                 : stateNodeQueue(state, stateName, visit);
-              return chosen ? chosen.then(start) : start(imageQueue);
+              return chosen ? chosen.then(start) : start(stateQueue);
             });
+          } catch (error) {
+            // Said below, and not with this error as its cause: a run's error
+            // is what its innermost cause says.
+            if (!givenNode || !wasNeverTaken(error)) throw error;
           } finally {
+            if (takesRoom) {
+              await giveBackStepRoom(
+                stepRoomOf(stateName, executionId, blackboard),
+              );
+            }
             if (state.concurrency) await groups.release(stateName);
           }
+          throw new Error(
+            `state ${stateName} was given room on server ${givenNode}, whose worker took none of its steps for ${NODE_TAKES_WITHIN}`,
+          );
         };
         // Execute State
         const stateOutput =
@@ -3217,8 +3349,9 @@ strictTemplates.registerHelper(Handlebars.helpers);
     }
   }
   // Child programs (block bodies) compile with the same class.
-  (NullSafeLookupCompiler.prototype as unknown as { compiler: unknown }).compiler =
-    NullSafeLookupCompiler;
+  (
+    NullSafeLookupCompiler.prototype as unknown as { compiler: unknown }
+  ).compiler = NullSafeLookupCompiler;
   env.JavaScriptCompiler = NullSafeLookupCompiler;
 }
 

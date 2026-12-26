@@ -959,6 +959,43 @@ describe("an agent run starts once per step", () => {
     });
   });
 
+  /** A stream that says the run began, then ends with this gRPC error. */
+  function begunThenEndsWith(code: number, details: string) {
+    const ended = Object.assign(new Error(details), { code, details });
+    executeAgentMock.mockImplementationOnce(
+      (_request: unknown, hooks: Hooks) => {
+        hooks.onRunBegun?.();
+        return Promise.reject(ended);
+      },
+    );
+    return ended;
+  }
+
+  it("lets a start the orchestrator put off be tried again, since no run was made", async () => {
+    inActivity();
+    const putOff = begunThenEndsWith(
+      10,
+      "This could not be started just now. Try again in a moment.",
+    );
+
+    await expect(
+      executeAgentActivity({ agentId: AGENT, input: "task", context: {} }),
+    ).rejects.toBe(putOff);
+    expect(cancelMock).not.toHaveBeenCalled();
+  });
+
+  it("does not try again when the connection is lost after the run began", async () => {
+    inActivity();
+    begunThenEndsWith(14, "Connection dropped");
+
+    await expect(
+      executeAgentActivity({ agentId: AGENT, input: "task", context: {} }),
+    ).rejects.toMatchObject({
+      nonRetryable: true,
+      type: "AgentRunInterrupted",
+    });
+  });
+
   it("answers the persisted failure of the run an earlier attempt began", async () => {
     inActivity({ run_begun: true, execution_id: "run-1" });
     persistedStatus("Failed");
@@ -1847,6 +1884,65 @@ describe("a host action heartbeats while it runs, and a gated one's approval is 
       vi.useRealTimers();
       activityContext.current = undefined;
     }
+  });
+});
+
+// AEGIS ADR-152, Update `steps-by-size-2026-12-23`.
+describe("a container state's room on a server", () => {
+  const params = {
+    workflow_execution_id: "exec-1",
+    state_name: "CHECK",
+    tenant_id: "t-1",
+  };
+
+  beforeEach(() => runHostActionMock.mockReset());
+
+  it.each([
+    [{ ok: true, result_json: '{"node_id":"node-2"}' }, { node_id: "node-2" }],
+    [{ ok: true, result_json: "null" }, {}],
+    [
+      {
+        ok: false,
+        result_json: '{"wait_seconds":15}',
+        sentence: "Step CHECK asks for 8 GiB and 4 CPUs. It waits: …",
+      },
+      { wait_seconds: 15 },
+    ],
+    [
+      { ok: false, result_json: "null", sentence: "Step CHECK asks for …" },
+      { refused: "Step CHECK asks for …" },
+    ],
+  ])("reads the orchestrator's answer %j", async (answer, expected) => {
+    runHostActionMock.mockResolvedValueOnce(answer);
+
+    await expect(
+      activitiesModule.takeStepRoomActivity({ ...params, only_node: "node-2" }),
+    ).resolves.toEqual(expected);
+    expect(runHostActionMock).toHaveBeenCalledWith(
+      {
+        workflow_execution_id: "exec-1",
+        action: "step_room_take",
+        args_json: '{"only_node":"node-2"}',
+        state_name: "CHECK",
+      },
+      "t-1",
+    );
+  });
+
+  it("is given back by the state's name", async () => {
+    runHostActionMock.mockResolvedValueOnce({ ok: true, result_json: "null" });
+
+    await activitiesModule.giveBackStepRoomActivity(params);
+
+    expect(runHostActionMock).toHaveBeenCalledWith(
+      {
+        workflow_execution_id: "exec-1",
+        action: "step_room_give_back",
+        args_json: "{}",
+        state_name: "CHECK",
+      },
+      "t-1",
+    );
   });
 });
 

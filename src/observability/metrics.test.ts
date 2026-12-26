@@ -12,8 +12,12 @@ describe("aegis_temporal_worker_ready", () => {
     const { register } = await import("./metrics.js");
     const { markReady } = await import("../startup.js");
 
-    expect(await register.metrics()).toContain("\naegis_temporal_worker_ready 0");
+    expect(await register.metrics()).toContain(
+      "\naegis_temporal_worker_ready 0",
+    );
     markReady();
-    expect(await register.metrics()).toContain("\naegis_temporal_worker_ready 1");
+    expect(await register.metrics()).toContain(
+      "\naegis_temporal_worker_ready 1",
+    );
   });
 });

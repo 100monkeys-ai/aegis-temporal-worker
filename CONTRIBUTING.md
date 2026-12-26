@@ -82,7 +82,7 @@ TemporalWorkflowDefinition (JSON)
 ↓ HTTP POST /register-workflow
 Temporal Worker (this repo)
 ├── Activities → gRPC → Rust AegisRuntime :50051
-└── Events → HTTP → Rust /v1/temporal-events
+└── Events → gRPC (mutual TLS) → Rust ExecutionEvents
 ```
 
 Key source files:

@@ -262,6 +262,8 @@ const activities = {
   stopStateServicesActivity: async () => ({ removed: 1 }),
   chooseBuildHostActivity: async () => ({ task_queue: TASK_QUEUE }),
   chooseStateNodeActivity: async () => ({}),
+  takeStepRoomActivity: async () => ({}),
+  giveBackStepRoomActivity: async () => undefined,
 };
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));

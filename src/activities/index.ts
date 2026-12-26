@@ -646,7 +646,12 @@ export async function executeAgentActivity(params: {
       { error, agent_id: params.agentId, execution_id: run.execution_id },
       "Agent execution activity failed",
     );
-    if (!runBegun) {
+    // ABORTED before a run's id is the orchestrator putting the start off: it
+    // made no run, so the activity's retries may ask again
+    // (aegis-architecture ITEM-297). A lost connection has another code.
+    const putOff =
+      !run.execution_id && (error as { code?: number } | null)?.code === 10;
+    if (!runBegun || putOff) {
       throw error;
     }
     if (run.execution_id) {
@@ -1603,6 +1608,82 @@ export async function chooseStateNodeActivity(): Promise<{
 }> {
   const task_queue = advertisedNodeTaskQueue();
   return task_queue ? { task_queue } : {};
+}
+
+/** A container state that takes room on a server, or gives it back. */
+export interface StepRoomRequest {
+  workflow_execution_id: string;
+  state_name: string;
+  tenant_id?: string;
+  /** The one server it may run on: the host of its unpushed image. */
+  only_node?: string;
+}
+
+/**
+ * Where a container state stands: on `node_id`, or on whichever server takes
+ * it when none is named; waiting, to ask again after `wait_seconds`; or
+ * `refused`, with the orchestrator's sentence.
+ */
+export interface StepRoomAnswer {
+  node_id?: string;
+  wait_seconds?: number;
+  refused?: string;
+}
+
+/**
+ * Take room on a server for a container state (AEGIS ADR-152, Update
+ * `steps-by-size-2026-12-23`). The orchestrator reads what the state asks for
+ * from the run's manifest and answers at once. Asking again changes nothing.
+ */
+export async function takeStepRoomActivity(
+  params: StepRoomRequest,
+): Promise<StepRoomAnswer> {
+  const answer = await aegisRuntimeClient.runHostAction(
+    {
+      workflow_execution_id: params.workflow_execution_id,
+      action: "step_room_take",
+      args_json: JSON.stringify(
+        params.only_node ? { only_node: params.only_node } : {},
+      ),
+      state_name: params.state_name,
+    },
+    params.tenant_id || undefined,
+  );
+  const result = (JSON.parse(answer.result_json || "null") ?? {}) as {
+    node_id?: string;
+    wait_seconds?: number;
+  };
+  if (answer.ok) return result.node_id ? { node_id: result.node_id } : {};
+  if (typeof result.wait_seconds === "number") {
+    logger.info(
+      {
+        workflow_execution_id: params.workflow_execution_id,
+        state_name: params.state_name,
+        waits_for: answer.sentence,
+      },
+      "A container state waits for room on a server",
+    );
+    return { wait_seconds: result.wait_seconds };
+  }
+  return {
+    refused:
+      answer.sentence || `state ${params.state_name} was given no room to run`,
+  };
+}
+
+/** Give back the room of a container state that has ended. */
+export async function giveBackStepRoomActivity(
+  params: StepRoomRequest,
+): Promise<void> {
+  await aegisRuntimeClient.runHostAction(
+    {
+      workflow_execution_id: params.workflow_execution_id,
+      action: "step_room_give_back",
+      args_json: "{}",
+      state_name: params.state_name,
+    },
+    params.tenant_id || undefined,
+  );
 }
 
 /** An image build's outcome by the short name the workflow reads. */

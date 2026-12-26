@@ -57,11 +57,21 @@ describe("the Node line", () => {
     let steps = 0;
     for (const file of readdirSync(dir).filter((f) => /\.ya?ml$/.test(f))) {
       const lines = readFileSync(join(dir, file), "utf8").split("\n");
-      const uses = lines.filter((l) => /uses:\s*actions\/setup-node@/.test(l)).length;
-      const reads = lines.filter((l) => /^\s*node-version-file:\s*"?\.nvmrc"?\s*$/.test(l)).length;
+      const uses = lines.filter((l) =>
+        /uses:\s*actions\/setup-node@/.test(l),
+      ).length;
+      const reads = lines.filter((l) =>
+        /^\s*node-version-file:\s*"?\.nvmrc"?\s*$/.test(l),
+      ).length;
       steps += uses;
-      expect(`${file}: ${reads} of ${uses} read .nvmrc`).toBe(`${file}: ${uses} of ${uses} read .nvmrc`);
-      expect(lines.filter((l) => /^\s*node-version:/.test(l)).map((l) => `${file}: ${l.trim()}`)).toEqual([]);
+      expect(`${file}: ${reads} of ${uses} read .nvmrc`).toBe(
+        `${file}: ${uses} of ${uses} read .nvmrc`,
+      );
+      expect(
+        lines
+          .filter((l) => /^\s*node-version:/.test(l))
+          .map((l) => `${file}: ${l.trim()}`),
+      ).toEqual([]);
     }
     // ci.yml sets up Node in two jobs, npm-publish.yml in two, security.yml
     // in one.
@@ -77,7 +87,8 @@ describe("the Node line", () => {
     const range = pkg.devDependencies["@types/node"] as string;
     expect(range).toMatch(exact);
     expect(lock.packages[""].devDependencies["@types/node"]).toBe(range);
-    const resolved = lock.packages["node_modules/@types/node"].version as string;
+    const resolved = lock.packages["node_modules/@types/node"]
+      .version as string;
     expect(resolved.split(".")[0]).toBe(major);
   });
 });

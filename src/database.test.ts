@@ -107,7 +107,9 @@ describe("Database.saveWorkflowDefinition", () => {
       version: "1.0.0",
       initial_state: "START",
       context: {},
-      states: { START: { kind: "System", command: "echo ok", transitions: [] } },
+      states: {
+        START: { kind: "System", command: "echo ok", transitions: [] },
+      },
     });
 
     const [sql] = queryMock.mock.calls[0] as [string, unknown[]];
@@ -131,7 +133,9 @@ describe("Database.saveWorkflowDefinition", () => {
         version: "1.0.0",
         initial_state: "START",
         context: {},
-        states: { START: { kind: "System", command: "echo ok", transitions: [] } },
+        states: {
+          START: { kind: "System", command: "echo ok", transitions: [] },
+        },
       }),
     ).rejects.toMatchObject({ name: "WorkflowTenantConflictError" });
   });

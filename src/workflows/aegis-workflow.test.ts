@@ -20,6 +20,8 @@ const { activityMocks, terminalActivityMocks, executeAgentRpcMock } =
         executeParallelContainerRunActivity: vi.fn(),
         startStateServicesActivity: vi.fn(),
         stopStateServicesActivity: vi.fn(),
+        takeStepRoomActivity: vi.fn(),
+        giveBackStepRoomActivity: vi.fn(),
         executeOutputHandlerActivity: vi.fn(),
         runRepositoryActionActivity: vi.fn(),
         runImageGenerateActivity: vi.fn(),
@@ -592,10 +594,7 @@ describe("aegis_workflow container orchestration behavior", () => {
       await aegis_workflow({ workflow_id: "wf-1", input: { q: raw } });
 
       const sent = activityMocks.executeContainerRunActivity.mock.calls[0][0];
-      expect(sent.command).toEqual([
-        "echo",
-        "a&amp;b &lt;c&gt; &quot;d&quot;",
-      ]);
+      expect(sent.command).toEqual(["echo", "a&amp;b &lt;c&gt; &quot;d&quot;"]);
       expect(sent.env.Q).toBe(raw);
     });
 
@@ -1489,7 +1488,13 @@ describe("aegis_workflow container orchestration behavior", () => {
       succeeded: 2,
       failed: 0,
       results: [
-        { name: "sealed", exit_code: 0, stdout: "", stderr: "", duration_ms: 1 },
+        {
+          name: "sealed",
+          exit_code: 0,
+          stdout: "",
+          stderr: "",
+          duration_ms: 1,
+        },
         { name: "plain", exit_code: 0, stdout: "", stderr: "", duration_ms: 1 },
       ],
     });
@@ -6659,7 +6664,10 @@ describe("an Action state runs the workflow's own operation", () => {
   it.each([
     ["no prompt", undefined],
     ["an empty prompt", { prompt: "" }],
-    ["a prompt that renders empty", { prompt: "{{#if input.nothing}}x{{/if}}" }],
+    [
+      "a prompt that renders empty",
+      { prompt: "{{#if input.nothing}}x{{/if}}" },
+    ],
     ["a prompt of spaces", { prompt: "   " }],
   ])(
     "'image_generate' with %s fails the state before any call",
@@ -7454,6 +7462,200 @@ describe("a run that an older worker began", () => {
   });
 });
 
+// AEGIS ADR-152, Update `steps-by-size-2026-12-23` (zaru ITEM-1939): a
+// container state runs, with its services, on the server the orchestrator found
+// room on, and gives the room back when it has ended.
+describe("a container state takes room on a server before it starts", () => {
+  const ran = {
+    exit_code: 0,
+    stdout: "",
+    stderr: "",
+    duration_ms: 1,
+    attempts: 1,
+  };
+  const check = {
+    kind: "ContainerRun" as const,
+    container_run_name: "check",
+    container_run_image: "rust:1",
+    container_run_command: ["cargo", "test"],
+    transitions: [],
+  };
+  const queuesOf = (activity: string) =>
+    activityProxyReads
+      .filter((read) => read.activity === activity)
+      .map((read) => (read.options as { taskQueue?: string }).taskQueue);
+  const define = (state: Record<string, unknown>) =>
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition({ CHECK: { ...check, ...state } } as never, "CHECK"),
+    );
+  const run = () =>
+    aegis_workflow({ workflow_id: "wf-1", input: {}, tenant_id: "t-1" });
+  const asked = {
+    workflow_execution_id: "exec-123",
+    state_name: "CHECK",
+    tenant_id: "t-1",
+  };
+
+  beforeEach(() => {
+    for (const fn of Object.values(activityMocks)) {
+      fn.mockReset();
+    }
+    activityProxyReads.length = 0;
+    sleepMock.mockClear();
+    activityMocks.publishEventActivity.mockResolvedValue(undefined);
+    activityMocks.executeContainerRunActivity.mockResolvedValue(ran);
+    activityMocks.startStateServicesActivity.mockResolvedValue({
+      services: [],
+    });
+    activityMocks.stopStateServicesActivity.mockResolvedValue({ removed: 1 });
+  });
+
+  afterEach(() => patchModel.passedBefore.clear());
+
+  it("runs its step and its services on the server it was given", async () => {
+    activityMocks.takeStepRoomActivity.mockResolvedValue({ node_id: "node-2" });
+    define({ services: [{ name: "db", image: "postgres:17", ports: [5432] }] });
+
+    const result = await run();
+
+    expect(result.status).toBe("completed");
+    expect(activityMocks.takeStepRoomActivity).toHaveBeenCalledWith(asked);
+    for (const activity of [
+      "startStateServicesActivity",
+      "executeContainerRunActivity",
+      "stopStateServicesActivity",
+    ]) {
+      expect(queuesOf(activity)).toEqual(["aegis-agents@node-2"]);
+    }
+    expect(activityMocks.giveBackStepRoomActivity.mock.calls).toEqual([
+      [asked],
+    ]);
+    expect(
+      activityMocks.giveBackStepRoomActivity.mock.invocationCallOrder[0],
+    ).toBeGreaterThan(
+      activityMocks.stopStateServicesActivity.mock.invocationCallOrder[0],
+    );
+  });
+
+  it("waits while the servers are full, and asks again", async () => {
+    activityMocks.takeStepRoomActivity
+      .mockResolvedValueOnce({ wait_seconds: 5 })
+      .mockResolvedValueOnce({ wait_seconds: 15 })
+      .mockResolvedValueOnce({ node_id: "node-1" });
+    define({});
+
+    const result = await run();
+
+    expect(result.status).toBe("completed");
+    expect(sleepMock.mock.calls).toEqual([[5_000], [15_000]]);
+    expect(activityMocks.executeContainerRunActivity).toHaveBeenCalledTimes(1);
+    expect(activityMocks.giveBackStepRoomActivity).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails at once, with the numbers, when no server could hold it", async () => {
+    const sentence =
+      "Step CHECK asks for 16 GiB and 8 CPUs. The most a server here lends to one step is 12 GiB and 6 CPUs. Ask for less, or ask an operator for a larger server.";
+    activityMocks.takeStepRoomActivity.mockResolvedValue({ refused: sentence });
+    define({});
+
+    const result = await run();
+
+    expect(result.status).toBe("failed");
+    expect(result.error).toContain(sentence);
+    expect(sleepMock).not.toHaveBeenCalled();
+    expect(activityMocks.executeContainerRunActivity).not.toHaveBeenCalled();
+  });
+
+  it("gives its room back when its step fails", async () => {
+    activityMocks.takeStepRoomActivity.mockResolvedValue({ node_id: "node-1" });
+    activityMocks.executeContainerRunActivity.mockRejectedValue(
+      new Error("the engine went away"),
+    );
+    define({});
+
+    expect((await run()).status).toBe("failed");
+    expect(activityMocks.giveBackStepRoomActivity).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks for the one server that holds its unpushed image", async () => {
+    const image = `sha256:${"e".repeat(64)}`;
+    activityMocks.takeStepRoomActivity.mockResolvedValue({ node_id: "node-3" });
+    activityMocks.chooseBuildHostActivity.mockResolvedValue({
+      task_queue: "aegis-agents@node-3",
+    });
+    activityMocks.runImageBuildActivity.mockResolvedValue({
+      outcome: "built",
+      image,
+      image_id: image,
+      node_id: "node-3",
+      task_queue: "aegis-agents@node-3",
+      duration_ms: 1,
+      log: "",
+    });
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          IMAGE: {
+            kind: "ImageBuild",
+            image_build: {
+              name: "app",
+              source: { tree: "repos/app", revision: "r1" },
+              context: ".",
+              file: "Dockerfile",
+              destination: "app",
+            },
+            transitions: [{ condition: "always", target: "CHECK" }],
+          },
+          CHECK: {
+            ...check,
+            container_run_image: "{{{IMAGE.output.image}}}",
+          },
+        } as never,
+        "IMAGE",
+      ),
+    );
+
+    expect((await run()).status).toBe("completed");
+    expect(activityMocks.takeStepRoomActivity.mock.calls).toEqual([
+      [{ ...asked, only_node: "node-3" }],
+    ]);
+  });
+
+  it("stays on the run's queue where the orchestrator places nothing", async () => {
+    activityMocks.takeStepRoomActivity.mockResolvedValue({});
+    define({});
+
+    expect((await run()).status).toBe("completed");
+    expect(queuesOf("executeContainerRunActivity")).toEqual([undefined]);
+  });
+
+  it("asks for no room for a visit an older worker made", async () => {
+    patchModel.passedBefore.add("step-room:CHECK:1");
+    define({});
+
+    expect((await run()).status).toBe("completed");
+    expect(activityMocks.takeStepRoomActivity).not.toHaveBeenCalled();
+    expect(activityMocks.giveBackStepRoomActivity).not.toHaveBeenCalled();
+  });
+
+  it("says so when the server it was given takes none of its steps", async () => {
+    activityMocks.takeStepRoomActivity.mockResolvedValue({ node_id: "node-1" });
+    activityMocks.executeContainerRunActivity.mockRejectedValue(
+      Object.assign(new Error("activity timed out"), {
+        timeoutType: "SCHEDULE_TO_START",
+      }),
+    );
+    define({});
+
+    const result = await run();
+
+    expect(result.status).toBe("failed");
+    expect(result.error).toContain(
+      "state CHECK was given room on server node-1, whose worker took none of its steps for 10 minutes",
+    );
+  });
+});
+
 // AEGIS ADR-174: an ImageBuild state runs through the orchestrator's
 // RunImageBuild, never a ContainerRun. The worker renders the build, sends it
 // with the state's bound, and records the image or fails the state.
@@ -7807,15 +8009,11 @@ describe("an unpushed image's later states run on its build host", () => {
       activityMocks.startStateServicesActivity.mock.calls[0][0].services[0]
         .image,
     ).toBe(local("c"));
-    expect(queuesOf("startStateServicesActivity")).toEqual([
-      queueOf("node-2"),
-    ]);
+    expect(queuesOf("startStateServicesActivity")).toEqual([queueOf("node-2")]);
     expect(queuesOf("executeContainerRunActivity")).toEqual([
       queueOf("node-2"),
     ]);
-    expect(queuesOf("stopStateServicesActivity")).toEqual([
-      queueOf("node-2"),
-    ]);
+    expect(queuesOf("stopStateServicesActivity")).toEqual([queueOf("node-2")]);
   });
 
   it("runs a later build whose build argument names the image on the same host", async () => {
@@ -8946,8 +9144,7 @@ describe("the intent-to-execution pipeline (ADR-087 D2)", () => {
       async (req: { agentId: string }) => {
         ran.push(req.agentId);
         if (req.agentId === "aegis-code-validator-agent") {
-          const valid =
-            verdicts.length > 1 ? verdicts.shift()! : verdicts[0];
+          const valid = verdicts.length > 1 ? verdicts.shift()! : verdicts[0];
           return {
             status: "completed",
             output: { valid, summary: valid ? "ok" : "inputs are literals" },
@@ -8989,9 +9186,9 @@ describe("the intent-to-execution pipeline (ADR-087 D2)", () => {
       "aegis-code-validator-agent",
     ]);
     expect(result.blackboard?.EXECUTE_CODE?.output?.stdout).toBe("2");
-    expect(
-      activityMocks.destroyWorkspaceVolumeActivity,
-    ).toHaveBeenCalledTimes(1);
+    expect(activityMocks.destroyWorkspaceVolumeActivity).toHaveBeenCalledTimes(
+      1,
+    );
   });
 
   it("returns to WRITE_CODE when the validator refuses the code, then completes", async () => {
@@ -9022,9 +9219,9 @@ describe("the intent-to-execution pipeline (ADR-087 D2)", () => {
     expect(activityMocks.publishEventActivity).not.toHaveBeenCalledWith(
       expect.objectContaining({ event_type: "WorkflowExecutionCompleted" }),
     );
-    expect(
-      activityMocks.destroyWorkspaceVolumeActivity,
-    ).toHaveBeenCalledTimes(1);
+    expect(activityMocks.destroyWorkspaceVolumeActivity).toHaveBeenCalledTimes(
+      1,
+    );
   });
 
   it("ends the run failed in WRITE_FAILED when the code cannot be written", async () => {

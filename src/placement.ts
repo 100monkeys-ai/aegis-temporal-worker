@@ -16,6 +16,16 @@ export function nodeTaskQueue(
   return id ? `${queue}@${id}` : undefined;
 }
 
+/** The node a node's own queue names, or none for any other queue. */
+export function nodeOfTaskQueue(
+  queue: string,
+  nodeQueue: string | undefined,
+): string | undefined {
+  return nodeQueue?.startsWith(`${queue}@`)
+    ? nodeQueue.slice(queue.length + 1)
+    : undefined;
+}
+
 /**
  * `<queue>@image-builds@<tenant>`: the queue only the workers beside the build
  * hosts of `tenant` poll (each host's `spec.image_builds`, AEGIS ADR-174 D2).

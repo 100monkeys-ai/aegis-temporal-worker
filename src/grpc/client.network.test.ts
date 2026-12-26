@@ -78,8 +78,10 @@ function startServer(address: string, handlers: Handlers): Promise<number> {
   server.addService(AegisRuntime.service, handlers);
   servers.push(server);
   return new Promise((resolve, reject) =>
-    server.bindAsync(address, grpc.ServerCredentials.createInsecure(), (e, p) =>
-      e ? reject(e) : resolve(p),
+    server.bindAsync(
+      address,
+      grpc.ServerCredentials.createInsecure(),
+      (e, p) => (e ? reject(e) : resolve(p)),
     ),
   );
 }
@@ -169,7 +171,10 @@ describe("a stream the client has settled", () => {
         // The transport's error arrives after the client has its answer.
         setTimeout(() => {
           if (!call.cancelled) {
-            call.emit("error", { code: grpc.status.INTERNAL, details: INTERNAL_RST });
+            call.emit("error", {
+              code: grpc.status.INTERNAL,
+              details: INTERNAL_RST,
+            });
           }
         }, 200);
       },
@@ -203,7 +208,10 @@ describe("a stream the client has settled", () => {
         });
         setTimeout(() => {
           if (!call.cancelled) {
-            call.emit("error", { code: grpc.status.INTERNAL, details: INTERNAL_RST });
+            call.emit("error", {
+              code: grpc.status.INTERNAL,
+              details: INTERNAL_RST,
+            });
           }
         }, 1000);
       },
@@ -375,7 +383,10 @@ async function replaceableOrchestrator(name: string) {
           ? null
           : sleep(outageMs)
               .then(() =>
-                startServer(`127.0.0.2:${relay.port}`, orchestratorHandlers("B")),
+                startServer(
+                  `127.0.0.2:${relay.port}`,
+                  orchestratorHandlers("B"),
+                ),
               )
               .then(() => {
                 names.set(name, "127.0.0.2");
@@ -404,7 +415,13 @@ describe("the orchestrator's pod replaced under a kept client", () => {
       const orchestrator = await replaceableOrchestrator("core-a.aegis.test");
       const client = newClient(orchestrator.target);
       expect(
-        (await within(client.queryCortexPatterns({ error_signature: "e" }), 5_000, "warm-up")).ok,
+        (
+          await within(
+            client.queryCortexPatterns({ error_signature: "e" }),
+            5_000,
+            "warm-up",
+          )
+        ).ok,
       ).toBe(true);
 
       const heldStream = client.executeAgent(agentRequest("hold"));
@@ -459,7 +476,13 @@ describe("the orchestrator's pod replaced under a kept client", () => {
       const orchestrator = await replaceableOrchestrator("core-b.aegis.test");
       const client = newClient(orchestrator.target);
       expect(
-        (await within(client.queryCortexPatterns({ error_signature: "e" }), 5_000, "warm-up")).ok,
+        (
+          await within(
+            client.queryCortexPatterns({ error_signature: "e" }),
+            5_000,
+            "warm-up",
+          )
+        ).ok,
       ).toBe(true);
       const { t0, bUp } = orchestrator.replace(40_000);
 
@@ -497,7 +520,13 @@ describe("the orchestrator's pod replaced under a kept client", () => {
       const connectTimeoutMs = 5_000;
       const client = newClient(orchestrator.target, { connectTimeoutMs });
       expect(
-        (await within(client.queryCortexPatterns({ error_signature: "e" }), 5_000, "warm-up")).ok,
+        (
+          await within(
+            client.queryCortexPatterns({ error_signature: "e" }),
+            5_000,
+            "warm-up",
+          )
+        ).ok,
       ).toBe(true);
       orchestrator.replace(null);
 
@@ -531,7 +560,11 @@ describe("the orchestrator's pod replaced under a kept client", () => {
  * replaced pod that still takes a TCP connection but never completes an HTTP/2
  * handshake, as production saw on 2026-10-11.
  */
-async function darkeningRelay(host: string, port: number, upstreamPort: number) {
+async function darkeningRelay(
+  host: string,
+  port: number,
+  upstreamPort: number,
+) {
   let dark = false;
   const sockets: net.Socket[] = [];
   const listener = net.createServer((downstream) => {
@@ -601,7 +634,10 @@ describe("the orchestrator's name moved three times, each old address dark", () 
     const labels = ["A", "B", "C", "D"];
 
     async function generation(i: number, port: number) {
-      const upstream = await startServer("127.0.0.1:0", orchestratorHandlers(labels[i]));
+      const upstream = await startServer(
+        "127.0.0.1:0",
+        orchestratorHandlers(labels[i]),
+      );
       return darkeningRelay(hosts[i], port, upstream);
     }
 
@@ -643,7 +679,9 @@ describe("the orchestrator's name moved three times, each old address dark", () 
         );
       }
       expect(next.ms).toBeLessThanOrEqual(settings.connectTimeoutMs);
-      expect((next as any).value.at(-1).final_output).toBe(`served by ${labels[i]}`);
+      expect((next as any).value.at(-1).final_output).toBe(
+        `served by ${labels[i]}`,
+      );
       console.log(
         `[measure] replacement ${i}: the outage call failed after ${during.ms} ms; the next executeAgent reached ${hosts[i]} in ${next.ms} ms`,
       );

@@ -85,7 +85,7 @@ All configuration is via environment variables. See [`.env.example`](.env.exampl
 | `TEMPORAL_ADDRESS`       | `localhost:7233`                          | Temporal server gRPC address                           |
 | `TEMPORAL_NAMESPACE`     | `default`                                 | Temporal namespace                                     |
 | `TEMPORAL_TASK_QUEUE`    | `aegis-agents`                            | Worker task queue name                                 |
-| `AEGIS_NODE_ID`          | _(unset)_                                 | The id of the node beside this worker; it also polls `<queue>@<id>`, for states that use an image kept on that node and for states with services |
+| `AEGIS_NODE_ID`          | _(unset)_                                 | The id of the node beside this worker; it also polls `<queue>@<id>`, for the container states the orchestrator places on that node, for states that use an image kept on that node and for states with services |
 | `AEGIS_IMAGE_BUILDS_TENANT` | _(unset)_                              | On a build host, the tenant of the orchestrator's `spec.image_builds`; it takes that tenant's image builds. Needs `AEGIS_NODE_ID` |
 | `DATABASE_URL`           | _(required)_                              | PostgreSQL connection string                           |
 | `AEGIS_RUNTIME_GRPC_URL` | `localhost:50051`                         | Rust AegisRuntime gRPC address                         |
@@ -176,7 +176,7 @@ aegis-temporal-worker/
 │ ├── workflow-generator.ts # Generates Temporal workflow functions from definitions
 │ ├── activities/
 │ │ ├── index.ts # All activities (executeAgent, validateOutput, etc.)
-│ │ ├── event-activities.ts # publishEventActivity (HTTP → Rust /v1/temporal-events)
+│ │ ├── event-activities.ts # publishEventActivity (gRPC → ExecutionEvents)
 │ │ └── workflow-activities.ts # fetchWorkflowDefinition (DB lookup)
 │ ├── grpc/
 │ │ └── client.ts # gRPC client for AegisRuntime service
