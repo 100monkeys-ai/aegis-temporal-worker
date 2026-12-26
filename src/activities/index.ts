@@ -957,6 +957,9 @@ export async function validateOutputActivity(params: {
  * `ABSENT_CONFIDENCE` (aegis-orchestrator domain/validation.rs). */
 const ABSENT_VERDICT_CONFIDENCE = 0.8;
 
+/** The longest answer, in characters, a verdict is read from. */
+const VERDICT_ANSWER_MAX_CHARS = 1_000_000;
+
 interface AgentVerdict {
   agent: string;
   score: number;
@@ -975,13 +978,19 @@ function unitInterval(value: unknown): number | undefined {
  * Read an agent's final output as a verdict, by the orchestrator's contract
  * (read_judge_verdict): the first fenced block when there is one, else the
  * whole output, as a JSON object whose `score` is a number from 0.0 to 1.0.
- * Undefined when the output is not a verdict.
+ * Undefined when the output is not a verdict, or is longer than one is read from.
  */
 function readAgentVerdict(
   output: string,
 ): Omit<AgentVerdict, "agent" | "weight"> | undefined {
-  const fenced = /```[a-zA-Z]*\s*\n?([\s\S]*?)```/.exec(output);
-  const candidate = (fenced ? fenced[1] : output).trim();
+  if (output.length > VERDICT_ANSWER_MAX_CHARS) return undefined;
+  const opening = output.indexOf("```");
+  const closing = opening === -1 ? -1 : output.indexOf("```", opening + 3);
+  const candidate = (
+    closing === -1
+      ? output
+      : output.slice(opening + 3, closing).replace(/^[a-zA-Z]*/, "")
+  ).trim();
   let value: unknown;
   try {
     value = JSON.parse(candidate);

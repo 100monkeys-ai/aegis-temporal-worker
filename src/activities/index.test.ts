@@ -708,6 +708,53 @@ describe("ParallelAgents consensus without judges_for_parallel", () => {
     expect(result.consensus.strategy).toBe(strategy);
   });
 
+  it("reads the first fenced block, without its language and the space around it", async () => {
+    executeAgentMock
+      .mockResolvedValueOnce(
+        completedWith(
+          'My verdict:\n```json \n\n  {"score": 0.93, "confidence": 0.9}\n```\nand:\n```\n{"score": 0.1}\n```',
+        ),
+      )
+      .mockResolvedValueOnce(
+        completedWith('```{"score": 0.95, "confidence": 0.9}```'),
+      );
+
+    const result = await run();
+
+    expect(
+      result.consensus.metadata.individual_results.map(
+        (r: { score: number }) => r.score,
+      ),
+    ).toEqual([0.93, 0.95]);
+  });
+
+  it("reads no verdict from a fenced block that is not closed", async () => {
+    executeAgentMock
+      .mockResolvedValueOnce(
+        completedWith('```json\n{"score": 0.93, "confidence": 0.9}'),
+      )
+      .mockResolvedValueOnce(
+        completedWith('{"score": 0.95, "confidence": 0.9}'),
+      );
+
+    const result = await run();
+
+    expect(result.consensus.metadata.agents_without_verdict).toEqual([AGENT_A]);
+    expect(result.consensus.score).toBeCloseTo(0.95, 10);
+  });
+
+  it("reads a verdict from an answer of at most 1,000,000 characters", async () => {
+    const verdict = '{"score": 0.95, "confidence": 0.9}';
+    executeAgentMock
+      .mockResolvedValueOnce(completedWith(verdict.padEnd(1_000_001)))
+      .mockResolvedValueOnce(completedWith(verdict.padEnd(1_000_000)));
+
+    const result = await run();
+
+    expect(result.consensus.metadata.agents_without_verdict).toEqual([AGENT_A]);
+    expect(result.consensus.score).toBeCloseTo(0.95, 10);
+  });
+
   it("says there is no score to combine when no agent returns a verdict", async () => {
     executeAgentMock
       .mockResolvedValueOnce(completedWith("The code looks fine to me."))
