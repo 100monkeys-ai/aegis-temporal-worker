@@ -232,6 +232,51 @@ describe("a stream the client has settled", () => {
   });
 });
 
+describe("a container step's size", () => {
+  /** The resources core reads when a step names `resources`. */
+  async function received(resources?: {
+    cpu?: number;
+    memory?: string;
+    timeout?: string;
+  }) {
+    let request: any;
+    const port = await startServer("127.0.0.1:0", {
+      ExecuteContainerRun: (call: any, cb: grpc.sendUnaryData<any>) => {
+        request = call.request;
+        cb(null, { exit_code: 0, stdout: "", stderr: "", attempts: 1 });
+      },
+    });
+    await newClient(`127.0.0.1:${port}`).executeContainerRun({
+      execution_id: "exec-1",
+      state_name: "FETCH",
+      name: "fetch",
+      image: "node:24",
+      command: ["true"],
+      resources,
+    });
+    return request.resources;
+  }
+
+  it.each([500, 4_000])(
+    "arrives whole: %i millicores, memory and time limit",
+    async (cpu) => {
+      expect(await received({ cpu, memory: "256Mi", timeout: "60s" })).toEqual({
+        cpu_millicores: cpu,
+        memory: "256Mi",
+        timeout: "60s",
+      });
+    },
+  );
+
+  it("names no CPU where the step names none", async () => {
+    expect(await received({ timeout: "60s" })).toEqual({
+      cpu_millicores: 0,
+      memory: "",
+      timeout: "60s",
+    });
+  });
+});
+
 describe("the status poll", () => {
   async function pollAgainst404(tenantId?: string) {
     const standIn = await statusStandIn(404, { error: "Execution not found" });

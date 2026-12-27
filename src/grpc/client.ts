@@ -912,10 +912,18 @@ class AegisRuntimeClient {
       meta.add("x-tenant-id", request.tenant_id);
     }
     if (call) meta.add("x-aegis-step-call", call);
+    // A manifest's `cpu` is `cpu_millicores` in the contract, and gRPC drops
+    // a field the contract does not have. Core counts a step that names no
+    // CPU as one whole CPU.
+    const { cpu, ...limits } = request.resources ?? {};
+    const sent = {
+      ...request,
+      resources: request.resources && { ...limits, cpu_millicores: cpu },
+    };
     await this.waitForChannel("ExecuteContainerRun");
     return new Promise((resolve, reject) => {
       this.client.ExecuteContainerRun(
-        request,
+        sent,
         meta,
         (error: Error | null, response: ExecuteContainerRunResponse) => {
           if (error) {
