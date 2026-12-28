@@ -166,6 +166,18 @@ vi.mock("@temporalio/workflow", () => ({
     cancel(): void {
       scopeCancels.push(true);
     }
+    static current() {
+      return {
+        consideredCancelled:
+          cancellationModel.rootCancelled &&
+          cancellationModel.nonCancellableDepth === 0,
+        get cancelRequested(): Promise<never> {
+          return Promise.reject(
+            Object.assign(new Error("cancelled"), { name: "CancelledFailure" }),
+          );
+        },
+      };
+    }
     static async nonCancellable<T>(fn: () => Promise<T>): Promise<T> {
       cancellationModel.nonCancellableDepth++;
       try {
@@ -6984,6 +6996,55 @@ describe("a state's timeout bounds its step", () => {
     },
   );
 
+  it("notices within a minute that the worker of a container step is gone", async () => {
+    const ok = { exit_code: 0, stdout: "", stderr: "", duration_ms: 1 };
+    activityMocks.executeContainerRunActivity.mockResolvedValue({
+      ...ok,
+      attempts: 1,
+    });
+    activityMocks.executeParallelContainerRunActivity.mockResolvedValue({
+      results: [{ name: "lint", ...ok }],
+      all_succeeded: true,
+      any_succeeded: true,
+    });
+    const limitOf = (activity: string) =>
+      activityProxyReads
+        .filter((read) => read.activity === activity)
+        .map(
+          (read) =>
+            (read.options as { heartbeatTimeout?: string }).heartbeatTimeout,
+        );
+
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      containerDefinition({}),
+    );
+    await aegis_workflow({ workflow_id: "wf-1", input: {} });
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          TEST: {
+            kind: "ParallelContainerRun",
+            parallel_container_steps: [
+              { name: "lint", image: "node:24", command: ["true"] },
+            ],
+            transitions: [],
+          },
+        } as TemporalWorkflowDefinition["states"],
+        "TEST",
+      ),
+    );
+    await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(limitOf("executeContainerRunActivity")).toContain("1 minute");
+    expect(limitOf("executeContainerRunActivity")).not.toContain(undefined);
+    expect(limitOf("executeParallelContainerRunActivity")).toContain(
+      "1 minute",
+    );
+    expect(limitOf("executeParallelContainerRunActivity")).not.toContain(
+      undefined,
+    );
+  });
+
   it("gives a host_state_apply step, whose approval is waited for apart, a bound past the gate's 72 hours", async () => {
     activityMocks.fetchWorkflowDefinition.mockResolvedValue(
       baseDefinition(
@@ -8727,8 +8788,12 @@ describe("the ephemeral workspace of a cancelled run is destroyed (ADR-087 D4)",
       }),
     );
     const told: string[] = [];
+    const numbers: number[] = [];
     activityMocks.publishEventActivity.mockImplementation(
-      async (event: { event_type: string }) => {
+      async (event: {
+        event_type: string;
+        temporal_sequence_number: number;
+      }) => {
         if (
           cancellationModel.rootCancelled &&
           cancellationModel.nonCancellableDepth === 0
@@ -8736,6 +8801,7 @@ describe("the ephemeral workspace of a cancelled run is destroyed (ADR-087 D4)",
           throw cancelled();
         }
         told.push(event.event_type);
+        numbers.push(event.temporal_sequence_number);
       },
     );
     activityMocks.executeContainerRunActivity.mockImplementation(async () => {
@@ -8750,6 +8816,10 @@ describe("the ephemeral workspace of a cancelled run is destroyed (ADR-087 D4)",
 
     const ends = told.filter((event) => event.startsWith("WorkflowExecution"));
     expect(ends).toEqual(["WorkflowExecutionStarted", ...end]);
+    // The orchestrator refuses an event whose number is ahead of the last one
+    // it took, so a number given to an event that is never sent would leave
+    // the run's record running (ITEM-565).
+    expect(numbers).toEqual(numbers.map((_number, index) => index + 1));
   });
 
   it("destroys the workspace of a run superseded while it waits for its group", async () => {

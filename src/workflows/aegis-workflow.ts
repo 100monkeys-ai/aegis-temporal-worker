@@ -203,6 +203,7 @@ function parallelAgentsActivity(limitSeconds: number) {
 function containerRunActivities(boundSeconds: number, taskQueue?: string) {
   return proxyActivities<typeof activities>({
     startToCloseTimeout: `${boundSeconds + CONTAINER_RUN_MARGIN_SECONDS} seconds`,
+    heartbeatTimeout: CONTAINER_RUN_HEARTBEAT_TIMEOUT,
     retry: {
       maximumAttempts: 3,
     },
@@ -339,6 +340,14 @@ function innermostMessage(error: unknown): string {
 
 /** The time a container step's activity is given beyond its state's bound. */
 const CONTAINER_RUN_MARGIN_SECONDS = 60;
+
+/**
+ * Without a heartbeat for this long, a container step's worker is lost. Its
+ * activity beats every ten seconds while the step runs. Without this limit a
+ * run whose worker was replaced holds its room on the server until the step's
+ * own limit, a cancelled run too.
+ */
+const CONTAINER_RUN_HEARTBEAT_TIMEOUT = "1 minute";
 
 /**
  * Whether this visit of a state asks for the activity `change` put before its
@@ -1531,6 +1540,13 @@ async function runAegisWorkflow(
   let lastEvent: Promise<void> | undefined;
   const room = new SendingRoom(workflowInfo);
   const emit = async (eventType: string, extra: any = {}) => {
+    // The orchestrator takes a run's events in the order of their numbers and
+    // refuses one that is ahead. So a cancelled scope, whose event would never
+    // be sent, takes no number, and an event that has one is sent even when
+    // its scope is cancelled meanwhile. Otherwise the run's end is refused and
+    // its record stays running, with its room on the server (ITEM-565).
+    const scope = CancellationScope.current();
+    if (scope.consideredCancelled) await scope.cancelRequested;
     const sequence = temporalSequenceNumber++;
     // A step's output goes once with an event, and only as much of it as
     // Temporal takes. What an activity is given is not compared on replay.
@@ -1545,7 +1561,10 @@ async function runAegisWorkflow(
       timestamp: new Date().toISOString(),
       ...extra,
     }) as PublishEventParams;
-    const send = () => publishEventActivity(room.fit(event));
+    const send = () =>
+      CancellationScope.nonCancellable(() =>
+        publishEventActivity(room.fit(event)),
+      );
     // Nothing is awaited, and no mark is left, unless an event is under way:
     // a run whose steps follow one another keeps the history it always had,
     // and a run that sent these side by side on an older worker repeats that.
