@@ -232,6 +232,53 @@ describe("a stream the client has settled", () => {
   });
 });
 
+// aegis-architecture ITEM-565: the core removes a step's container when the
+// step's call is dropped, so a cancelled run has to drop it.
+describe("a cancelled container step", () => {
+  const step = {
+    execution_id: "exec-1",
+    state_name: "BUILD",
+    name: "build",
+    image: "node:24",
+    command: ["sleep", "600"],
+  };
+
+  it.each(["while it runs", "before it is sent"])(
+    "drops its call at the core (%s)",
+    async (when) => {
+      let taken = false;
+      let dropped = false;
+      const port = await startServer("127.0.0.1:0", {
+        ExecuteContainerRun: (call: any) => {
+          taken = true;
+          call.on("cancelled", () => {
+            dropped = true;
+          });
+        },
+      });
+      const controller = new AbortController();
+      if (when === "before it is sent") controller.abort();
+      let ended: unknown;
+      void newClient(`127.0.0.1:${port}`)
+        .executeContainerRun(step, undefined, controller.signal)
+        .then(
+          () => (ended = "answered"),
+          (error: unknown) => (ended = error),
+        );
+      if (when === "while it runs") {
+        await vi.waitFor(() => expect(taken).toBe(true), 5_000);
+        expect(ended).toBeUndefined();
+        controller.abort();
+        await vi.waitFor(() => expect(dropped).toBe(true), 5_000);
+      }
+      await vi.waitFor(
+        () => expect(ended).toMatchObject({ code: grpc.status.CANCELLED }),
+        5_000,
+      );
+    },
+  );
+});
+
 describe("a container step's size", () => {
   /** The resources core reads when a step names `resources`. */
   async function received(resources?: {

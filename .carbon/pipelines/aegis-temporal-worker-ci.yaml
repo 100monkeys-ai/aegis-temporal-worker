@@ -113,20 +113,18 @@ spec:
 
       # ---- test: Test -----------------------------------------------------
       # src/platform/platform.test.ts runs openssl, which GitHub's runner has
-      # and node:24-slim has not, so it is installed first. Debian's apt reads
-      # deb.debian.org over http, port 80: the slim image has no CA
-      # certificates, and apt checks each package against its signed index.
+      # and node:24-slim has not. So this state runs in the full image of the
+      # same Node line, which has it: installing it in the slim one takes plain
+      # http, which the run's security context refuses.
       TEST:
         kind: ContainerRun
         name: Test
         needs: [LINT_AND_BUILD]
-        image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/node:24-slim@sha256:c86ecead9e55a5210ac1727de38a4ca840bf03dcaf34dc9749addbf383b1920c
+        image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/node@sha256:2eff7bfe375e165896a9398f15ec98647a1882909c9fb31fca16dd3e1dfe3624
         shell: true
         command:
           - |
             set -eu
-            apt-get update
-            apt-get install -y --no-install-recommends openssl
             cp -a /workspace/. /src/ && cd /src
             npm ci
             npm test
@@ -140,7 +138,6 @@ spec:
         network:
           egress:
             - preset: npm
-            - { host: deb.debian.org, ports: [80], protocol: http }
         transitions: []
 
       # ---- image: Image ---------------------------------------------------

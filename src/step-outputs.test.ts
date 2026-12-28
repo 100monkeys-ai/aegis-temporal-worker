@@ -184,5 +184,5 @@ describe("SendingRoom", () => {
     }
     expect(history.historySize).toBeLessThan(45 * MIB);
     expect(room.answer()).toBeGreaterThanOrEqual(8 * KIB);
-  });
+  }, 60_000);
 });

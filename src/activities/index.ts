@@ -1357,6 +1357,40 @@ function refusalOf(error: unknown, type: string): unknown {
     : error;
 }
 
+/** How often a container step's activity heartbeats while its call is open. */
+export const CONTAINER_STEP_HEARTBEAT_INTERVAL_MS = 10_000;
+
+/**
+ * Runs a container step's call to the core with a heartbeat beside it.
+ * Temporal tells a running activity of a cancellation only in the answer to a
+ * heartbeat: the signal then drops the call, the core removes the step's
+ * container and gives its room back, and the activity ends as cancelled
+ * instead of holding its run until the container ends by itself
+ * (aegis-architecture ITEM-565). No heartbeat timeout goes with it, so a
+ * worker that is gone is noticed as before, at the step's limit.
+ */
+async function whileBeating<T>(
+  run: (signal: AbortSignal | undefined) => Promise<T>,
+): Promise<T> {
+  const activity = currentActivityContext();
+  const signal = activity?.cancellationSignal;
+  const heartbeats = activity
+    ? setInterval(
+        () => activity.heartbeat(),
+        CONTAINER_STEP_HEARTBEAT_INTERVAL_MS,
+      )
+    : undefined;
+  try {
+    const answer = await run(signal);
+    if (signal?.aborted) throw signal.reason;
+    return answer;
+  } catch (error) {
+    throw signal?.aborted ? (signal.reason ?? error) : error;
+  } finally {
+    if (heartbeats) clearInterval(heartbeats);
+  }
+}
+
 /**
  * Execute a single deterministic container step without an LLM loop (ADR-050)
  *
@@ -1379,9 +1413,12 @@ export async function executeContainerRunActivity({
   );
 
   try {
-    const response = await aegisRuntimeClient.executeContainerRun(
-      params,
-      containerStepCall(),
+    const response = await whileBeating((signal) =>
+      aegisRuntimeClient.executeContainerRun(
+        params,
+        containerStepCall(),
+        signal,
+      ),
     );
     logger.info(
       {
@@ -1444,40 +1481,43 @@ export async function executeParallelContainerRunActivity(params: {
 
   // The steps of one state share its call; the core tells them by name.
   const call = containerStepCall();
-  const settled = await Promise.allSettled(
-    params.steps.map(async (step) => {
-      const request: ExecuteContainerRunRequest = {
-        execution_id: params.execution_id,
-        state_name: params.state_name,
-        name: step.name,
-        image: step.image,
-        image_pull_policy: params.image_pull_policy,
-        command: step.command,
-        env: step.env,
-        workdir: step.workdir,
-        volumes: step.volumes,
-        resources: step.resources,
-        registry_credentials: step.registry_credentials,
-        shell: step.shell ?? false,
-        max_attempts: 1,
-        tenant_id: params.tenant_id || undefined,
-        security_context_name: params.securityContextName,
-        // The run each step is placed on the network of (AEGIS ADR-169 D8).
-        workflow_execution_id: params.execution_id,
-        network: step.network,
-        cache: step.cache,
-        artifacts: step.artifacts,
-        // The step's declared user and read-only root (AEGIS ADR-087 D5,
-        // aegis-architecture ITEM-7), as the ContainerRun path sends them.
-        run_as_user: step.run_as_user,
-        read_only_root_filesystem: step.read_only_root_filesystem ?? false,
-      };
-      const response = await aegisRuntimeClient.executeContainerRun(
-        request,
-        call,
-      );
-      return { name: step.name, ...response };
-    }),
+  const settled = await whileBeating((signal) =>
+    Promise.allSettled(
+      params.steps.map(async (step) => {
+        const request: ExecuteContainerRunRequest = {
+          execution_id: params.execution_id,
+          state_name: params.state_name,
+          name: step.name,
+          image: step.image,
+          image_pull_policy: params.image_pull_policy,
+          command: step.command,
+          env: step.env,
+          workdir: step.workdir,
+          volumes: step.volumes,
+          resources: step.resources,
+          registry_credentials: step.registry_credentials,
+          shell: step.shell ?? false,
+          max_attempts: 1,
+          tenant_id: params.tenant_id || undefined,
+          security_context_name: params.securityContextName,
+          // The run each step is placed on the network of (AEGIS ADR-169 D8).
+          workflow_execution_id: params.execution_id,
+          network: step.network,
+          cache: step.cache,
+          artifacts: step.artifacts,
+          // The step's declared user and read-only root (AEGIS ADR-087 D5,
+          // aegis-architecture ITEM-7), as the ContainerRun path sends them.
+          run_as_user: step.run_as_user,
+          read_only_root_filesystem: step.read_only_root_filesystem ?? false,
+        };
+        const response = await aegisRuntimeClient.executeContainerRun(
+          request,
+          call,
+          signal,
+        );
+        return { name: step.name, ...response };
+      }),
+    ),
   );
 
   const results = settled.map((r, i) => {

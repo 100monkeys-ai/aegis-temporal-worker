@@ -613,6 +613,66 @@ describe("executeContainerRunActivity", () => {
     ]);
   });
 
+  // aegis-architecture ITEM-565: Temporal tells a running activity of a
+  // cancellation only in the answer to a heartbeat, and the core removes a
+  // step's container when the step's call is dropped.
+  it.each(["one step", "parallel steps"])(
+    "beats while it runs, and a cancelled run ends its call (%s)",
+    async (kind) => {
+      vi.useFakeTimers();
+      const controller = new AbortController();
+      const heartbeat = vi.fn();
+      activityContext.current = {
+        info: {},
+        heartbeat,
+        cancellationSignal: controller.signal,
+      };
+      // As the client does it: the call goes on until its signal ends it.
+      executeContainerRunMock.mockImplementation(
+        (_request: unknown, _call: unknown, signal?: AbortSignal) =>
+          new Promise((_resolve, reject) => {
+            signal?.addEventListener("abort", () =>
+              reject(grpcError(1, "Cancelled on client")),
+            );
+          }),
+      );
+      try {
+        let ended: unknown;
+        const running =
+          kind === "one step"
+            ? activitiesModule.executeContainerRunActivity(step)
+            : activitiesModule.executeParallelContainerRunActivity({
+                execution_id: "wf-exec-8",
+                state_name: "TEST",
+                steps: ["a", "b"].map((name) => ({
+                  name,
+                  image: "rust:1",
+                  command: ["true"],
+                })),
+                completion: "best_effort",
+              });
+        void running.then(
+          () => (ended = "answered"),
+          (error: unknown) => (ended = error),
+        );
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(heartbeat.mock.calls.length).toBeGreaterThanOrEqual(2);
+        expect(ended).toBeUndefined();
+
+        controller.abort(new CancelledFailure("CANCELLED"));
+        await vi.advanceTimersByTimeAsync(0);
+        expect(ended).toBeInstanceOf(CancelledFailure);
+
+        const beats = heartbeat.mock.calls.length;
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(heartbeat.mock.calls.length).toBe(beats);
+      } finally {
+        activityContext.current = undefined;
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it("leaves a transport error to the activity's retries", async () => {
     const unavailable = grpcError(14, "connection refused");
     executeContainerRunMock.mockRejectedValue(unavailable);

@@ -904,6 +904,8 @@ class AegisRuntimeClient {
   async executeContainerRun(
     request: ExecuteContainerRunRequest,
     call?: string,
+    /** Aborting drops the call, and the core removes the step's container. */
+    signal?: AbortSignal,
   ): Promise<ExecuteContainerRunResponse> {
     const token = await getServiceToken();
     const meta = new grpc.Metadata();
@@ -922,29 +924,34 @@ class AegisRuntimeClient {
     };
     await this.waitForChannel("ExecuteContainerRun");
     return new Promise((resolve, reject) => {
-      this.client.ExecuteContainerRun(
-        sent,
-        meta,
-        (error: Error | null, response: ExecuteContainerRunResponse) => {
-          if (error) {
-            logger.error(
-              { error, state_name: request.state_name },
-              "Container run execution failed",
-            );
-            reject(error);
-          } else {
-            logger.info(
-              {
-                exit_code: response.exit_code,
-                attempts: response.attempts,
-                state_name: request.state_name,
-              },
-              "Container run completed",
-            );
-            resolve(response);
-          }
-        },
-      );
+      const drop = () => open?.cancel();
+      const open: grpc.ClientUnaryCall | undefined =
+        this.client.ExecuteContainerRun(
+          sent,
+          meta,
+          (error: Error | null, response: ExecuteContainerRunResponse) => {
+            signal?.removeEventListener("abort", drop);
+            if (error) {
+              logger.error(
+                { error, state_name: request.state_name },
+                "Container run execution failed",
+              );
+              reject(error);
+            } else {
+              logger.info(
+                {
+                  exit_code: response.exit_code,
+                  attempts: response.attempts,
+                  state_name: request.state_name,
+                },
+                "Container run completed",
+              );
+              resolve(response);
+            }
+          },
+        );
+      if (signal?.aborted) drop();
+      else signal?.addEventListener("abort", drop, { once: true });
     });
   }
 

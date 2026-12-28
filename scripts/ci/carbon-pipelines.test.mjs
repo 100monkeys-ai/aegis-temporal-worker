@@ -17,7 +17,9 @@
 //   pipeline nor a recorded reason (JOBS below), or JOBS names a job that
 //   no workflow has;
 // - a literal image is not pulled from ghcr.io/100monkeys-ai/, or a Node
-//   image is not the Dockerfile's (one Node line, .nvmrc).
+//   image is neither the Dockerfile's (one Node line, .nvmrc) nor the full
+//   image of that line, which TEST needs for openssl;
+// - a pipeline asks for plain http, which no run gets.
 //
 // It reads YAML line by line, as src/node-version.test.ts does, so it needs
 // nothing installed: `node --test scripts/ci/*.test.mjs` runs it, and so
@@ -69,6 +71,10 @@ const TRIGGERS = {
 };
 
 const pipeline = (name) => `.carbon/pipelines/${name}.yaml`;
+
+// The full image of the Dockerfile's Node line, for TEST alone: it has openssl.
+const NODE_WITH_OPENSSL =
+  "ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/node@sha256:2eff7bfe375e165896a9398f15ec98647a1882909c9fb31fca16dd3e1dfe3624";
 
 // The keys of a YAML mapping at one indent, from the line after `start`
 // (a regex, or null for the document) until a line indented less.
@@ -199,7 +205,9 @@ test("every image is pulled from ghcr.io/100monkeys-ai/, and every Node image is
       const m = line.match(/^\s*(?:-\s+)?image:\s*['"]?([^'"\s#]+)/);
       if (!m || m[1].includes("{{")) continue;
       assert.match(m[1], /^ghcr\.io\/100monkeys-ai\//, `${name}: ${m[1]}`);
-      if (/\/node[:@]/.test(m[1])) assert.equal(m[1], dockerfileNode, `${name}: the Node image`);
+      if (/\/node[:@]/.test(m[1]) && m[1] !== NODE_WITH_OPENSSL) {
+        assert.equal(m[1], dockerfileNode, `${name}: the Node image`);
+      }
     }
   }
 });
@@ -219,15 +227,20 @@ function stateText(name, state) {
 }
 
 // GitHub's runner has openssl and node:24-slim has none: a test that runs it
-// fails in TEST unless TEST installs it. Debian's apt reads deb.debian.org
-// over http, port 80, as the slim image has no CA certificates; apt checks
-// each package against its signed index.
-test(`${CI}: TEST installs openssl when a test runs it`, () => {
+// needs TEST to run in the full Node image of the same line. Installing it in
+// the slim image takes plain http, as that image has no CA certificates, and
+// the security context a run gets admits https alone.
+test(`${CI}: TEST runs in an image with openssl when a test runs it`, () => {
   const runsOpenssl = readdirSync(join(root, "src"), { recursive: true })
     .filter((file) => file.endsWith(".test.ts"))
     .some((file) => /execFileSync\(\s*"openssl"/.test(read(join("src", file))));
   if (!runsOpenssl) return;
   const state = stateText(CI, "TEST");
-  assert.match(state, /^\s+apt-get install -y --no-install-recommends openssl$/m);
-  assert.match(state, /^\s+- \{ host: deb\.debian\.org, ports: \[80\], protocol: http \}$/m);
+  assert.ok(state.includes(`image: ${NODE_WITH_OPENSSL}`), "TEST's image");
+});
+
+test("no pipeline asks for plain http", () => {
+  for (const name of [CI, SECURITY]) {
+    assert.doesNotMatch(read(pipeline(name)), /protocol: http\b|ports: \[80\]/, name);
+  }
 });
