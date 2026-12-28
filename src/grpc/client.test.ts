@@ -1559,4 +1559,46 @@ describe("AegisRuntimeClient.runImageBuild", () => {
       "UNAVAILABLE: orchestrator",
     );
   });
+
+  it("cancels its call when the signal aborts", async () => {
+    let answer: (error: Error) => void = () => {};
+    const call = {
+      cancel: vi.fn(() =>
+        answer(new Error("1 CANCELLED: Cancelled on client")),
+      ),
+    };
+    const rpc = vi.fn((_req: any, _meta: any, cb: any) => {
+      answer = (error) => cb(error, undefined);
+      return call;
+    });
+    runtimeWith(rpc);
+
+    const { aegisRuntimeClient } = await import("./client.js");
+    const cancelling = new AbortController();
+    const build = aegisRuntimeClient.runImageBuild(
+      request,
+      "tenant-a",
+      cancelling.signal,
+    );
+    await vi.waitFor(() => expect(rpc).toHaveBeenCalledTimes(1));
+    cancelling.abort();
+
+    await expect(build).rejects.toThrow("CANCELLED");
+    expect(call.cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks for no build once the signal has aborted", async () => {
+    const rpc = vi.fn();
+    runtimeWith(rpc);
+
+    const { aegisRuntimeClient } = await import("./client.js");
+    await expect(
+      aegisRuntimeClient.runImageBuild(
+        request,
+        "tenant-a",
+        AbortSignal.abort(new Error("the state is over")),
+      ),
+    ).rejects.toThrow("the state is over");
+    expect(rpc).not.toHaveBeenCalled();
+  });
 });

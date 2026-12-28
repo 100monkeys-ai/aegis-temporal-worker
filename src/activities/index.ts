@@ -1743,13 +1743,19 @@ const IMAGE_BUILD_OUTCOMES: Record<string, ImageBuildAnswer["outcome"]> = {
   IMAGE_BUILD_OUTCOME_TIMED_OUT: "timed_out",
 };
 
+/** How often an image build's activity heartbeats while its call is open. */
+const IMAGE_BUILD_HEARTBEAT_INTERVAL_MS = 30_000;
+
 /**
  * Run an ImageBuild state (AEGIS ADR-174) through RunImageBuild: the
  * orchestrator builds the rendered build on its node's rootless engine and
  * re-checks every rule the manifest's registration did. A refusal, a failed
  * build and a timeout are answered, not thrown; only a transport error
- * throws, so the activity's retries cover it alone. A field the state did
- * not set is not sent, and a field the orchestrator did not set is absent
+ * throws, so the activity's retries cover it alone. The activity heartbeats
+ * while the call is open, its wait for another build included, and ends the
+ * call when it is cancelled, so no build is made for a state that is over. A
+ * field the
+ * state did not set is not sent, and a field the orchestrator did not set is absent
  * from the answer, never "".
  */
 export async function runImageBuildActivity(
@@ -1787,10 +1793,23 @@ export async function runImageBuildActivity(
   if (params.target) request.target = params.target;
   if (params.network) request.network = params.network;
 
-  const response = await aegisRuntimeClient.runImageBuild(
-    request,
-    params.tenant_id || undefined,
-  );
+  const activity = currentActivityContext();
+  const heartbeats = activity
+    ? setInterval(() => activity.heartbeat(), IMAGE_BUILD_HEARTBEAT_INTERVAL_MS)
+    : undefined;
+  const response = await aegisRuntimeClient
+    .runImageBuild(
+      request,
+      params.tenant_id || undefined,
+      activity?.cancellationSignal,
+    )
+    .catch((error: unknown) => {
+      const signal = activity?.cancellationSignal;
+      throw signal?.aborted ? (signal.reason ?? error) : error;
+    })
+    .finally(() => {
+      if (heartbeats) clearInterval(heartbeats);
+    });
 
   const answer: ImageBuildAnswer = {
     outcome: IMAGE_BUILD_OUTCOMES[response.outcome] ?? "unspecified",

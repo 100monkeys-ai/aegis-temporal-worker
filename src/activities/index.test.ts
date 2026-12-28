@@ -2193,6 +2193,71 @@ describe("runImageBuildActivity", () => {
     });
   });
 
+  // Else the orchestrator would build, and push, for a run that is over.
+  it("ends its call to the orchestrator when it is cancelled, and ends as cancelled", async () => {
+    const cancelling = new AbortController();
+    activityContext.current = {
+      info: { heartbeatDetails: undefined },
+      heartbeat: vi.fn(),
+      cancellationSignal: cancelling.signal,
+    };
+    try {
+      runImageBuildMock.mockImplementation(
+        (_request: unknown, _tenant: unknown, signal?: AbortSignal) =>
+          new Promise((_resolve, reject) => {
+            signal?.addEventListener("abort", () =>
+              reject(new Error("1 CANCELLED: Cancelled on client")),
+            );
+          }),
+      );
+
+      const build = activitiesModule.runImageBuildActivity(params);
+      cancelling.abort(new Error("the state is over"));
+
+      await expect(build).rejects.toThrow("the state is over");
+    } finally {
+      activityContext.current = undefined;
+    }
+  });
+
+  // Its limit holds hours of waiting for another build (DEC-174 CLAUSE-12), so
+  // a lost worker shows by its silence.
+  it("heartbeats while the build waits and runs, and stops once it is answered", async () => {
+    vi.useFakeTimers();
+    try {
+      const heartbeat = vi.fn();
+      activityContext.current = {
+        info: { heartbeatDetails: undefined },
+        heartbeat,
+        cancellationSignal: new AbortController().signal,
+      };
+      let finish: (response: unknown) => void = () => {};
+      runImageBuildMock.mockReturnValue(
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      );
+
+      const build = activitiesModule.runImageBuildActivity(params);
+      await vi.advanceTimersByTimeAsync(90_000);
+      expect(heartbeat.mock.calls.length).toBeGreaterThanOrEqual(3);
+
+      finish({
+        outcome: "IMAGE_BUILD_OUTCOME_FAILED",
+        node_id: "node-1",
+        duration_ms: 0,
+        log: "",
+      });
+      await build;
+      const beatsAtEnd = heartbeat.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(90_000);
+      expect(heartbeat.mock.calls.length).toBe(beatsAtEnd);
+    } finally {
+      vi.useRealTimers();
+      activityContext.current = undefined;
+    }
+  });
+
   it("answers no more of a failed build's log than its run may take", async () => {
     runImageBuildMock.mockResolvedValue({
       outcome: "IMAGE_BUILD_OUTCOME_FAILED",

@@ -364,15 +364,18 @@ function visitTakes(change: string, stateName: string, visit: number): boolean {
 
 /**
  * The activity that runs an ImageBuild state (AEGIS ADR-174): its limit is
- * the state's bound, which the build is also sent and stops at, plus a
- * margin. It retries only a transport error, since every outcome of a build
+ * the state's bound, which the build is also sent and stops at, plus the time
+ * it may wait for another build on its host, which its bound does not count,
+ * and a margin. It heartbeats, so a lost worker does not hold the run for all
+ * of that. It retries only a transport error, since every outcome of a build
  * is answered, not thrown; a build sent again builds from the host's cache.
  * It runs on `taskQueue`, the run's build host's own (AEGIS ADR-174 D6), or
  * on the run's queue for a build sent before a run had one.
  */
 function imageBuildActivity(boundSeconds: number, taskQueue?: string) {
   return proxyActivities<typeof activities>({
-    startToCloseTimeout: `${boundSeconds + IMAGE_BUILD_MARGIN_SECONDS} seconds`,
+    startToCloseTimeout: `${boundSeconds + IMAGE_BUILD_TURN_WAIT_SECONDS + IMAGE_BUILD_MARGIN_SECONDS} seconds`,
+    heartbeatTimeout: IMAGE_BUILD_HEARTBEAT_TIMEOUT,
     retry: {
       maximumAttempts: 3,
     },
@@ -418,6 +421,16 @@ async function runBuildHostQueue(
 const IMAGE_BUILD_MARGIN_SECONDS = 60;
 
 /**
+ * The longest an image build waits for another one on its host. The
+ * orchestrator ends the wait then (TURN_WAIT in its run_image_build.rs): an
+ * activity that ended sooner would send the build again while it waits.
+ */
+const IMAGE_BUILD_TURN_WAIT_SECONDS = 6 * 3600;
+
+/** Without a heartbeat for this long, an image build's worker is lost. */
+const IMAGE_BUILD_HEARTBEAT_TIMEOUT = "2 minutes";
+
+/**
  * The bound a state's omitted `timeout` gives it at least: the default a
  * Human state has always had, now every kind's (ADR-015, Update of
  * 2026-12-19). Wide until p95 data on step durations exists.
@@ -433,6 +446,8 @@ export const STATE_TIMEOUT_DEFAULT_SECONDS = 3600;
 class StateBound {
   readonly declared: boolean;
   seconds: number;
+  /** What the step may wait beyond the bound, in seconds. */
+  private waits = 0;
 
   constructor(timeout: string | undefined) {
     this.declared = timeout !== undefined && timeout !== "";
@@ -444,6 +459,16 @@ class StateBound {
   /** The step's own limit, in seconds: an omitted timeout widens to it. */
   ownLimit(seconds: number): void {
     if (!this.declared && seconds > this.seconds) this.seconds = seconds;
+  }
+
+  /** The step may wait `seconds` that its bound does not count. */
+  mayWait(seconds: number): void {
+    this.waits = seconds;
+  }
+
+  /** When the state ends, in seconds after it began. */
+  get end(): number {
+    return this.seconds + this.waits;
   }
 }
 
@@ -510,7 +535,9 @@ function containerResourcesWithin(
  * workflow with it, and fails with "State <NAME> timed out after <N> s": the
  * run takes the state's on_failure transition if it declares one, and
  * otherwise fails. A Human state is bounded by its own wait, whose timeout
- * answers its default_response.
+ * answers its default_response. An ImageBuild state lasts longer than its bound
+ * by the time it may wait for another build, and its build, which stops at the
+ * bound itself, does not.
  */
 async function runWithinStateTimeout(
   state: WorkflowState,
@@ -534,17 +561,17 @@ async function runWithinStateTimeout(
   );
   for (;;) {
     if (settled) return await outcome;
-    const seconds = bound.seconds;
-    const remainingMs = startedAt + seconds * 1000 - Date.now();
+    const end = bound.end;
+    const remainingMs = startedAt + end * 1000 - Date.now();
     if (remainingMs <= 0) break;
-    // Wakes when the step ends, when an omitted timeout widens to the step's
-    // own limit, or at the bound.
-    await condition(() => settled || bound.seconds !== seconds, remainingMs);
+    // Wakes when the step ends, when the state's end moves (an omitted timeout
+    // widens to the step's own limit, a build may wait), or at that end.
+    await condition(() => settled || bound.end !== end, remainingMs);
   }
   if (settled) return await outcome;
 
   scope.cancel();
-  const failure = `State ${stateName} timed out after ${bound.seconds} s`;
+  const failure = `State ${stateName} timed out after ${bound.end} s`;
   if (state.transitions?.some((t) => t.condition === "on_failure")) {
     return { status: "failed" as const, error: failure, timed_out: true };
   }
@@ -1002,6 +1029,10 @@ async function runImageBuildStep(
     throw new Error(
       `Invalid ImageBuild state '${stateName}': missing its build`,
     );
+  }
+  // A run that was under way before this keeps the end its history has.
+  if (visitTakes("image-build-wait", stateName, visit)) {
+    bound.mayWait(IMAGE_BUILD_TURN_WAIT_SECONDS + IMAGE_BUILD_MARGIN_SECONDS);
   }
   const render = (text: string) => renderTemplate(text, blackboard);
   const buildArgs: Record<string, string> = {};

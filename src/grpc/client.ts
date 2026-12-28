@@ -1260,11 +1260,13 @@ class AegisRuntimeClient {
    * Run a workflow's ImageBuild state (AEGIS ADR-174), RunImageBuild: the
    * orchestrator builds on its node's rootless engine and answers the
    * outcome. Only a transport error rejects; a refusal or a failed build is
-   * an outcome.
+   * an outcome. Aborting `signal` cancels the call, and the orchestrator ends
+   * the build.
    */
   async runImageBuild(
     request: RunImageBuildRequest,
     tenantId?: string,
+    signal?: AbortSignal,
   ): Promise<RunImageBuildResponse> {
     const token = await getServiceToken();
     const meta = new grpc.Metadata();
@@ -1273,11 +1275,15 @@ class AegisRuntimeClient {
       meta.add("x-tenant-id", tenantId);
     }
     await this.waitForChannel("RunImageBuild");
+    signal?.throwIfAborted();
     return new Promise((resolve, reject) => {
-      this.client.RunImageBuild(
+      const onAbort = () => call.cancel();
+      signal?.addEventListener("abort", onAbort);
+      const call: { cancel(): void } = this.client.RunImageBuild(
         request,
         meta,
         (error: Error | null, response: RunImageBuildResponse) => {
+          signal?.removeEventListener("abort", onAbort);
           if (error) {
             logger.error(
               {

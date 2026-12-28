@@ -6827,6 +6827,93 @@ describe("a state's timeout bounds its step", () => {
     });
   });
 
+  /** One ImageBuild state of 900 s, whose build answers through `built`. */
+  function slowBuild(): { built: () => void } {
+    activityMocks.chooseBuildHostActivity.mockResolvedValue({
+      task_queue: "aegis-agents@node-1",
+    });
+    const build = { built: () => {} };
+    activityMocks.runImageBuildActivity.mockReturnValue(
+      new Promise((resolve) => {
+        build.built = () =>
+          resolve({
+            outcome: "built",
+            image: "registry.example/app@sha256:1",
+            node_id: "node-1",
+            duration_ms: 61000,
+            log: "",
+          });
+      }),
+    );
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          APP_IMAGE: {
+            kind: "ImageBuild",
+            timeout: "900s",
+            image_build: {
+              name: "app",
+              source: { tree: "repos/app", revision: "1" },
+              context: ".",
+              file: "Dockerfile",
+              platforms: ["linux/amd64"],
+              build_args: {},
+              destination: "app",
+            },
+            transitions: [{ condition: "on_success", target: "DONE" }],
+          },
+          DONE: {
+            kind: "Action",
+            action: "update_blackboard",
+            transitions: [],
+          },
+        } as TemporalWorkflowDefinition["states"],
+        "APP_IMAGE",
+      ),
+    );
+    return build;
+  }
+
+  // The build itself is held to 900 s by the orchestrator; its wait for
+  // another build on the host is not its own time (DEC-174 CLAUSE-12).
+  it("lets an ImageBuild state wait past its timeout for another build", async () => {
+    const build = slowBuild();
+    const answered = now + 2 * 3600 * 1000;
+    vi.mocked(condition).mockImplementation(async (predicate, timeout) => {
+      for (let i = 0; i < 50; i++) {
+        if (predicate()) return true;
+        await Promise.resolve();
+      }
+      if (typeof timeout === "number" && now + timeout < answered) {
+        now += timeout;
+        return false;
+      }
+      now = answered;
+      build.built();
+      for (let i = 0; i < 50; i++) {
+        if (predicate()) return true;
+        await Promise.resolve();
+      }
+      return predicate();
+    });
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.error).toBeUndefined();
+    expect(scopeCancels).toHaveLength(0);
+    expect(result.final_state).toBe("DONE");
+  });
+
+  it("ends an ImageBuild state that is never answered after its timeout and the longest wait", async () => {
+    slowBuild();
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(scopeCancels).toHaveLength(1);
+    // 900 s, six hours and 60 s.
+    expect(result.error).toBe("State APP_IMAGE timed out after 22560 s");
+  });
+
   it("fails the run when the timed-out state declares no on_failure", async () => {
     activityMocks.fetchWorkflowDefinition.mockResolvedValue(
       agentDefinition({ timeout: "120s" }, false),
@@ -7817,7 +7904,9 @@ describe("an ImageBuild state builds its image through RunImageBuild", () => {
       most_answered: expect.any(Number),
     });
     expect(proxyActivities).toHaveBeenCalledWith({
-      startToCloseTimeout: "960 seconds",
+      // The state's 900 s, the six hours it may wait for another build, 60 s.
+      startToCloseTimeout: "22560 seconds",
+      heartbeatTimeout: "2 minutes",
       retry: { maximumAttempts: 3 },
       taskQueue: "aegis-agents@node-1",
     });
@@ -7878,7 +7967,8 @@ describe("an ImageBuild state builds its image through RunImageBuild", () => {
     expect(sent.network).toEqual(network);
     expect(sent).not.toHaveProperty("target");
     expect(proxyActivities).toHaveBeenCalledWith({
-      startToCloseTimeout: "3660 seconds",
+      startToCloseTimeout: "25260 seconds",
+      heartbeatTimeout: "2 minutes",
       retry: { maximumAttempts: 3 },
       taskQueue: "aegis-agents@node-1",
     });
