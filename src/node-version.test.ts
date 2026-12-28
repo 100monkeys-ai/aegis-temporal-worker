@@ -52,6 +52,12 @@ describe("the Node line", () => {
     expect(new Set(images).size).toBe(1);
   });
 
+  // AEGIS builds the image in this worker's own pipeline, and refuses a build
+  // file with a carriage return in it.
+  it("the Dockerfile's lines end in a line feed alone", () => {
+    expect(read("Dockerfile")).not.toContain("\r");
+  });
+
   it("every setup-node step in every workflow reads .nvmrc", () => {
     const dir = join(root, ".github/workflows");
     let steps = 0;
