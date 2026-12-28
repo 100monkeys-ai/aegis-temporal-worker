@@ -8822,6 +8822,62 @@ describe("the ephemeral workspace of a cancelled run is destroyed (ADR-087 D4)",
     expect(numbers).toEqual(numbers.map((_number, index) => index + 1));
   });
 
+  // Temporal replays a run on the worker that takes it over and compares what
+  // it asks for with its history. A run an older worker began sends its events
+  // in their own scope, and one refused there has used its number up; it goes
+  // on so to its end. Otherwise it would stand still after a deploy.
+  it.each([
+    ["this worker", false, true, []],
+    ["an older worker", true, false, ["WorkflowExecutionFailed"]],
+  ])(
+    "keeps to the way %s sends events when it began the run",
+    async (_, begunBefore, outlives, refused) => {
+      const mark = "events-outlive-cancellation";
+      if (begunBefore) patchModel.passedBefore.add(mark);
+      const asked: string[] = [];
+      patchModel.asked = (each) => asked.push(each);
+      activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+        baseDefinition({
+          BUILD: {
+            kind: "ContainerRun",
+            container_run_name: "build",
+            container_run_image: "node:22",
+            container_run_command: ["true"],
+            transitions: [],
+          },
+        }),
+      );
+      const shielded: boolean[] = [];
+      const refusals: string[] = [];
+      activityMocks.publishEventActivity.mockImplementation(
+        async (event: { event_type: string }) => {
+          const shield = cancellationModel.nonCancellableDepth > 0;
+          if (!cancellationModel.rootCancelled) shielded.push(shield);
+          else if (!shield) {
+            refusals.push(event.event_type);
+            throw cancelled();
+          }
+        },
+      );
+      activityMocks.executeContainerRunActivity.mockImplementation(async () => {
+        cancellationModel.rootCancelled = true;
+        throw cancelled();
+      });
+
+      await expect(
+        aegis_workflow({ workflow_id: "wf-1", input: {} }),
+      ).rejects.toMatchObject({ name: "CancelledFailure" });
+      patchModel.passedBefore.clear();
+      patchModel.asked = undefined;
+
+      expect(new Set(shielded)).toEqual(new Set([outlives]));
+      expect(refusals).toEqual(refused);
+      // Asked once, before the run's first event: a run is one or the other.
+      expect(asked.filter((each) => each === mark)).toHaveLength(1);
+      expect(asked[0]).toBe(mark);
+    },
+  );
+
   it("destroys the workspace of a run superseded while it waits for its group", async () => {
     activityMocks.fetchWorkflowDefinition.mockResolvedValue({
       ...baseDefinition({

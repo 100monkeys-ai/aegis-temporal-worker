@@ -1539,6 +1539,10 @@ async function runAegisWorkflow(
   // after the other: an event waits until the one before it was answered.
   let lastEvent: Promise<void> | undefined;
   const room = new SendingRoom(workflowInfo);
+  // Asked once, before the run's first event: a run an older worker began is
+  // replayed as that worker sent its events and goes on so to its end, or it
+  // would stand still on the worker that takes it over.
+  const outlivesCancellation = workflow.patched("events-outlive-cancellation");
   const emit = async (eventType: string, extra: any = {}) => {
     // The orchestrator takes a run's events in the order of their numbers and
     // refuses one that is ahead. So a cancelled scope, whose event would never
@@ -1546,7 +1550,9 @@ async function runAegisWorkflow(
     // its scope is cancelled meanwhile. Otherwise the run's end is refused and
     // its record stays running, with its room on the server (ITEM-565).
     const scope = CancellationScope.current();
-    if (scope.consideredCancelled) await scope.cancelRequested;
+    if (outlivesCancellation && scope.consideredCancelled) {
+      await scope.cancelRequested;
+    }
     const sequence = temporalSequenceNumber++;
     // A step's output goes once with an event, and only as much of it as
     // Temporal takes. What an activity is given is not compared on replay.
@@ -1561,10 +1567,11 @@ async function runAegisWorkflow(
       timestamp: new Date().toISOString(),
       ...extra,
     }) as PublishEventParams;
+    const publish = () => publishEventActivity(room.fit(event));
     const send = () =>
-      CancellationScope.nonCancellable(() =>
-        publishEventActivity(room.fit(event)),
-      );
+      outlivesCancellation
+        ? CancellationScope.nonCancellable(publish)
+        : publish();
     // Nothing is awaited, and no mark is left, unless an event is under way:
     // a run whose steps follow one another keeps the history it always had,
     // and a run that sent these side by side on an older worker repeats that.
