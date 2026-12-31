@@ -305,11 +305,6 @@ describe("AegisRuntimeClient.executeAgent", () => {
 
     await expect(promise).resolves.toMatchObject([
       {
-        event_type: "IterationCompleted",
-        execution_id: "exec-4",
-        output: "registered workflow",
-      },
-      {
         event_type: "ExecutionCompleted",
         execution_id: "exec-4",
         final_output: "registered workflow",
@@ -362,14 +357,96 @@ describe("AegisRuntimeClient.executeAgent", () => {
 
     await expect(promise).resolves.toMatchObject([
       expect.objectContaining({
-        event_type: "IterationFailed",
-        execution_id: "exec-5",
-        error_message: "tool blew up",
-      }),
-      expect.objectContaining({
         event_type: "ExecutionFailed",
         execution_id: "exec-5",
         reason: "tool blew up",
+        total_iterations: 2,
+      }),
+    ]);
+  });
+
+  it("answers the run's final event alone, however many tries came before it", async () => {
+    const call = mockCall();
+    mocks.executeAgentRpcMock.mockReturnValue(call);
+    const { aegisRuntimeClient } = await import("./client.js");
+    const promise = aegisRuntimeClient.executeAgent({
+      agent_id: "agent-1",
+      input: "plan",
+      context_json: "{}",
+      timeout_seconds: 300,
+    });
+    await callStarted();
+
+    for (let n = 1; n <= 5; n++) {
+      call.emit("data", {
+        event: "iteration_completed",
+        iteration_completed: {
+          execution_id: "exec-7",
+          iteration_number: n,
+          output: `answer ${n}`,
+        },
+      });
+    }
+    call.emit("data", {
+      event: "execution_completed",
+      execution_completed: {
+        execution_id: "exec-7",
+        final_output: "answer 5",
+        total_iterations: 5,
+      },
+    });
+
+    const events = await promise;
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      event_type: "ExecutionCompleted",
+      final_output: "answer 5",
+      total_iterations: 5,
+    });
+    expect(mocks.logger.info).toHaveBeenCalledWith(
+      expect.objectContaining({ event_count: 6, execution_id: "exec-7" }),
+      "Agent execution reached terminal event",
+    );
+  });
+
+  it("takes the latest output and the highest try when the stream ends early", async () => {
+    const call = mockCall();
+    mocks.executeAgentRpcMock.mockReturnValue(call);
+    mocks.fetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({ status: "Completed" }),
+    });
+    const { aegisRuntimeClient } = await import("./client.js");
+    const promise = aegisRuntimeClient.executeAgent({
+      agent_id: "agent-1",
+      input: "plan",
+      context_json: "{}",
+      timeout_seconds: 300,
+    });
+    await callStarted();
+
+    for (const [n, output] of [
+      [1, "first"],
+      [2, "second"],
+      [3, undefined],
+    ] as const) {
+      call.emit("data", {
+        event: "iteration_completed",
+        iteration_completed: {
+          execution_id: "exec-8",
+          iteration_number: n,
+          output,
+        },
+      });
+    }
+    call.emit("end");
+
+    await expect(promise).resolves.toEqual([
+      expect.objectContaining({
+        event_type: "ExecutionCompleted",
+        execution_id: "exec-8",
+        final_output: "second",
+        total_iterations: 3,
       }),
     ]);
   });

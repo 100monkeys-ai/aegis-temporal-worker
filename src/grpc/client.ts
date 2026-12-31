@@ -184,47 +184,34 @@ async function fetchPersistedExecutionStatus(
   };
 }
 
-function latestKnownOutput(events: ExecutionEvent[]): string | undefined {
-  for (let i = events.length - 1; i >= 0; i -= 1) {
-    const event = events[i];
-    if (event.final_output) {
-      return event.final_output;
-    }
-    if (event.output) {
-      return event.output;
-    }
-  }
-  return undefined;
-}
+/** What the events of a run have told so far: only what its end may need. */
+class RunSoFar {
+  /** How many events came. */
+  eventCount = 0;
+  highestIteration = 0;
+  latestOutput: string | undefined;
+  latestFailureReason: string | undefined;
 
-function latestFailureReason(events: ExecutionEvent[]): string | undefined {
-  for (let i = events.length - 1; i >= 0; i -= 1) {
-    const event = events[i];
-    if (event.reason) {
-      return event.reason;
-    }
-    if (event.error_message) {
-      return event.error_message;
-    }
+  add(event: ExecutionEvent): void {
+    this.eventCount += 1;
+    this.highestIteration = Math.max(
+      this.highestIteration,
+      event.iteration_number ?? 0,
+    );
+    this.latestOutput = event.final_output || event.output || this.latestOutput;
+    this.latestFailureReason =
+      event.reason || event.error_message || this.latestFailureReason;
   }
-  return undefined;
-}
-
-function highestIteration(events: ExecutionEvent[]): number {
-  return events.reduce(
-    (max, event) => Math.max(max, event.iteration_number ?? 0),
-    0,
-  );
 }
 
 function synthesizeTerminalEvent(
   status: string,
   executionId: string,
-  events: ExecutionEvent[],
+  run: RunSoFar,
   persistedError?: string,
 ): ExecutionEvent | null {
   const timestamp = new Date().toISOString();
-  const totalIterations = highestIteration(events);
+  const totalIterations = run.highestIteration;
 
   switch (status) {
     case "completed":
@@ -232,7 +219,7 @@ function synthesizeTerminalEvent(
         event_type: "ExecutionCompleted",
         execution_id: executionId,
         timestamp,
-        final_output: latestKnownOutput(events),
+        final_output: run.latestOutput,
         total_iterations: totalIterations,
       };
     case "failed":
@@ -242,7 +229,7 @@ function synthesizeTerminalEvent(
         timestamp,
         reason:
           persistedError ??
-          latestFailureReason(events) ??
+          run.latestFailureReason ??
           "Execution reached persisted failed state",
         total_iterations: totalIterations,
       };
@@ -253,7 +240,7 @@ function synthesizeTerminalEvent(
         timestamp,
         reason:
           persistedError ??
-          latestFailureReason(events) ??
+          run.latestFailureReason ??
           "Execution reached persisted cancelled state",
         total_iterations: totalIterations,
       };
@@ -368,7 +355,8 @@ class AegisRuntimeClient {
   }
 
   /**
-   * Execute an agent (streaming response for real-time events)
+   * Execute an agent (streaming response for real-time events). The answer
+   * holds the run's final event alone.
    */
   async executeAgent(
     request: ExecuteAgentRequest,
@@ -395,7 +383,7 @@ class AegisRuntimeClient {
     await this.waitForChannel("ExecuteAgent");
 
     return new Promise((resolve, reject) => {
-      const events: ExecutionEvent[] = [];
+      const run = new RunSoFar();
       let settled = false;
       let executionId: string | undefined;
       let idleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -452,8 +440,8 @@ class AegisRuntimeClient {
         hooks.signal?.removeEventListener("abort", onAbort);
       };
 
-      const settleWithEvents = (
-        resolvedEvents: ExecutionEvent[],
+      const settleWith = (
+        finalEvent: ExecutionEvent,
         logMessage: string,
         logLevel: "info" | "error" = "info",
       ) => {
@@ -464,17 +452,16 @@ class AegisRuntimeClient {
         settled = true;
         cleanup();
 
-        const terminalEvent = resolvedEvents.at(-1);
         logger[logLevel](
           {
-            event_type: terminalEvent?.event_type,
-            event_count: resolvedEvents.length,
-            execution_id: terminalEvent?.execution_id ?? executionId,
-            reason: terminalEvent?.reason ?? undefined,
+            event_type: finalEvent.event_type,
+            event_count: run.eventCount,
+            execution_id: finalEvent.execution_id,
+            reason: finalEvent.reason ?? undefined,
           },
           logMessage,
         );
-        resolve(resolvedEvents);
+        resolve([finalEvent]);
       };
 
       const scheduleFallbackProbe = () => {
@@ -500,16 +487,16 @@ class AegisRuntimeClient {
           return;
         }
         const runId = executionId;
-        events.push({
+        const finalEvent: ExecutionEvent = {
           event_type: "ExecutionFailed",
           execution_id: runId,
           timestamp: new Date().toISOString(),
           reason,
-          total_iterations: highestIteration(events),
-        });
+          total_iterations: run.highestIteration,
+        };
         if (!cancelRun) {
-          settleWithEvents(
-            events,
+          settleWith(
+            finalEvent,
             "Agent execution failed: status polling exhausted",
             "error",
           );
@@ -536,10 +523,10 @@ class AegisRuntimeClient {
           )
           .finally(() => {
             logger.error(
-              { execution_id: runId, event_count: events.length, reason },
+              { execution_id: runId, event_count: run.eventCount, reason },
               "Agent execution failed: status polling exhausted",
             );
-            resolve(events);
+            resolve([finalEvent]);
           });
       };
 
@@ -599,14 +586,13 @@ class AegisRuntimeClient {
             const synthesizedEvent = synthesizeTerminalEvent(
               status,
               executionId,
-              events,
+              run,
               error,
             );
 
             if (synthesizedEvent) {
-              events.push(synthesizedEvent);
-              settleWithEvents(
-                events,
+              settleWith(
+                synthesizedEvent,
                 "Agent execution resolved from persisted terminal state",
                 synthesizedEvent.event_type === "ExecutionFailed"
                   ? "error"
@@ -679,7 +665,7 @@ class AegisRuntimeClient {
           { event_type: event.event_type },
           "Received execution event",
         );
-        events.push(event);
+        run.add(event);
         if (event.event_type === "ExecutionStarted") {
           // ExecutionStarted is sent before the orchestrator has made the
           // run, and its execution_id is a placeholder no read can find; the
@@ -691,8 +677,8 @@ class AegisRuntimeClient {
         }
 
         if (TERMINAL_EVENT_TYPES.has(event.event_type)) {
-          settleWithEvents(
-            events,
+          settleWith(
+            event,
             event.event_type === "ExecutionFailed"
               ? "Agent execution failed"
               : "Agent execution reached terminal event",
