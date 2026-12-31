@@ -3,13 +3,13 @@
  * Connects to Temporal Server and starts processing workflow/activity tasks
  */
 
-import { NativeConnection, Worker } from "@temporalio/worker";
+import { type NativeConnection, Worker } from "@temporalio/worker";
 import { config } from "./config.js";
 import { logger } from "./logger.js";
 import * as activitiesModule from "./activities/index.js";
 import { instrumentActivity } from "./observability/metrics.js";
 import { platformConfigFromEnv } from "./platform/config.js";
-import { startPlatform } from "./platform/client.js";
+import { platformIdentity, startPlatform } from "./platform/client.js";
 import { hostLoss, untilHostLost, untilHostRuns } from "./host.js";
 import { markReady, markWaiting, waitFor } from "./startup.js";
 import {
@@ -17,6 +17,7 @@ import {
   imageBuildTaskQueue,
   nodeTaskQueue,
 } from "./placement.js";
+import { TemporalConnection } from "./temporal-connection.js";
 
 /**
  * Wrap every exported activity function with Prometheus instrumentation.
@@ -119,10 +120,14 @@ export async function startWorker(): Promise<void> {
     );
 
     // Connect to Temporal Server
-    const connection = await waitFor(
-      `Temporal at ${config.temporal.address}`,
-      () => NativeConnection.connect({ address: config.temporal.address }),
+    const temporal = new TemporalConnection(
+      config.temporal.address,
+      config.temporal.tls,
+      config.temporal.tls ? platformIdentity() : undefined,
     );
+    const connected = () =>
+      waitFor(`Temporal at ${config.temporal.address}`, () => temporal.open());
+    await connected();
 
     logger.info(
       { address: config.temporal.address },
@@ -136,9 +141,11 @@ export async function startWorker(): Promise<void> {
         await untilHostRuns();
         logger.info("This server runs containers again");
       }
-      const workers = await createWorkers(connection, buildsTenant);
+      const workers = await createWorkers(await connected(), buildsTenant);
+      temporal.follow(workers);
       markReady();
       lost = await workUntilHostLost(workers);
+      temporal.follow([]);
       if (!lost) return;
     }
   } catch (error) {

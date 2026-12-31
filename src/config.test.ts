@@ -58,6 +58,34 @@ describe("config", () => {
     }
   });
 
+  it("speaks TLS to Temporal only when TEMPORAL_TLS_CA_CERT names a CA", async () => {
+    process.env.DATABASE_URL =
+      "postgresql://temporal:temporal@localhost:5432/aegis";
+    const load = async (ca: string, name: string) => {
+      vi.resetModules();
+      process.env.TEMPORAL_TLS_CA_CERT = ca;
+      process.env.TEMPORAL_TLS_SERVER_NAME = name;
+      return (await import("./config.js")).config.temporal.tls;
+    };
+
+    try {
+      expect(await load("", "")).toBeUndefined();
+      expect(await load("/tls/ca.crt", "")).toEqual({
+        caCertPath: "/tls/ca.crt",
+      });
+      expect(await load("/tls/ca.crt", "frontend.temporal")).toEqual({
+        caCertPath: "/tls/ca.crt",
+        serverName: "frontend.temporal",
+      });
+      await expect(load("", "frontend.temporal")).rejects.toThrow(
+        "TEMPORAL_TLS_SERVER_NAME is set without TEMPORAL_TLS_CA_CERT",
+      );
+    } finally {
+      delete process.env.TEMPORAL_TLS_CA_CERT;
+      delete process.env.TEMPORAL_TLS_SERVER_NAME;
+    }
+  });
+
   it("starts without a Keycloak service account when none of its variables is set", async () => {
     vi.resetModules();
 

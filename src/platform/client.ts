@@ -311,6 +311,16 @@ export function executionEvents(): ExecutionEventsChannel {
   return installed.channel;
 }
 
+/** The worker's platform certificate, kept current. */
+export function platformIdentity(): PlatformIdentity {
+  if (!installed) {
+    throw new Error(
+      "the platform client is not started: the worker has no certificate without it",
+    );
+  }
+  return installed.identity;
+}
+
 /** For tests. */
 export function installPlatform(
   value:

@@ -21,6 +21,16 @@ const configSchema = z.object({
     // spec.image_builds.tenant): it also answers which build host takes a
     // run's image builds. Unset or empty, its node is no build host.
     imageBuildsTenant: z.string().optional(),
+    // TLS to Temporal, showing the worker's platform certificate (AEGIS
+    // ADR-171). Absent, the connection is plaintext.
+    tls: z
+      .object({
+        // The CA Temporal's certificate is checked against, PEM.
+        caCertPath: z.string(),
+        // The name on that certificate, when it is not the address's host.
+        serverName: z.string().optional(),
+      })
+      .optional(),
   }),
   database: z.object({
     url: z.string(),
@@ -71,6 +81,7 @@ const configSchema = z.object({
 });
 
 export type Config = z.infer<typeof configSchema>;
+export type TemporalTls = NonNullable<Config["temporal"]["tls"]>;
 
 export const SERVICE_ACCOUNT_VARS = [
   "KEYCLOAK_HOST",
@@ -101,6 +112,19 @@ function serviceAccountFromEnv(): Config["serviceAccount"] {
   };
 }
 
+/** An unset variable renders as an empty one in the compose stack. */
+function temporalTlsFromEnv(): Config["temporal"]["tls"] {
+  const caCertPath = process.env.TEMPORAL_TLS_CA_CERT?.trim();
+  const serverName = process.env.TEMPORAL_TLS_SERVER_NAME?.trim();
+  if (!caCertPath) {
+    if (!serverName) return undefined;
+    throw new Error(
+      "TEMPORAL_TLS_SERVER_NAME is set without TEMPORAL_TLS_CA_CERT: the connection to Temporal would be plaintext",
+    );
+  }
+  return { caCertPath, ...(serverName ? { serverName } : {}) };
+}
+
 function loadConfig(): Config {
   return configSchema.parse({
     temporal: {
@@ -109,6 +133,7 @@ function loadConfig(): Config {
       taskQueue: process.env.TEMPORAL_TASK_QUEUE,
       nodeId: process.env.AEGIS_NODE_ID,
       imageBuildsTenant: process.env.AEGIS_IMAGE_BUILDS_TENANT,
+      tls: temporalTlsFromEnv(),
     },
     database: {
       url: process.env.DATABASE_URL,

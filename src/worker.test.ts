@@ -8,7 +8,19 @@ const { createWorker, temporal } = vi.hoisted(() => ({
     taskQueue: "aegis-agents",
     nodeId: undefined as string | undefined,
     imageBuildsTenant: undefined as string | undefined,
+    tls: undefined as { caCertPath: string; serverName?: string } | undefined,
   },
+}));
+
+const { platformIdentity } = vi.hoisted(() => ({
+  platformIdentity: {
+    current: vi.fn<() => { certificatePem: string; keyPem: string }>(),
+    onChange: vi.fn(),
+  },
+}));
+
+vi.mock("node:fs/promises", () => ({
+  readFile: vi.fn(async () => Buffer.from("ca")),
 }));
 
 vi.mock("@temporalio/worker", () => ({
@@ -35,6 +47,7 @@ vi.mock("./platform/config.js", () => ({
 
 vi.mock("./platform/client.js", () => ({
   startPlatform: vi.fn(async () => {}),
+  platformIdentity: () => platformIdentity,
 }));
 
 vi.mock("./activities/index.js", () => ({
@@ -82,6 +95,10 @@ describe("startWorker", () => {
     createWorker.mockImplementation(async () => ({
       run: vi.fn(async () => {}),
     }));
+    platformIdentity.onChange.mockClear();
+    platformIdentity.current
+      .mockReset()
+      .mockReturnValue({ certificatePem: "certificate", keyPem: "key" });
     host.hostLoss.mockReset().mockResolvedValue(undefined);
     host.untilHostLost.mockReset().mockReturnValue(new Promise(() => {}));
     host.untilHostRuns.mockReset().mockResolvedValue(undefined);
@@ -90,6 +107,7 @@ describe("startWorker", () => {
   afterEach(() => {
     temporal.nodeId = undefined;
     temporal.imageBuildsTenant = undefined;
+    temporal.tls = undefined;
     advertiseNodeTaskQueue(undefined);
   });
 
@@ -142,6 +160,24 @@ describe("startWorker", () => {
     await startWorker();
 
     expect(started()).toHaveLength(2);
+  });
+
+  it("shows Temporal its platform certificate when the setting is there, and follows its renewals", async () => {
+    temporal.tls = { caCertPath: "/tls/ca.crt" };
+
+    await startWorker();
+
+    expect(NativeConnection.connect).toHaveBeenLastCalledWith({
+      address: "aegis-temporal:7233",
+      tls: {
+        serverRootCACertificate: Buffer.from("ca"),
+        clientCertPair: {
+          crt: Buffer.from("certificate"),
+          key: Buffer.from("key"),
+        },
+      },
+    });
+    expect(platformIdentity.onChange).toHaveBeenCalledTimes(1);
   });
 
   // zaru ITEM-1866: each used to end the process at its first failure.
@@ -240,6 +276,46 @@ describe("startWorker", () => {
       expect(createWorker).toHaveBeenCalledTimes(2);
       expect(second.run).toHaveBeenCalledTimes(1);
       expect(startupView()).toEqual({ ready: true });
+
+      second.end();
+      await working;
+    });
+
+    it("makes its next workers on a connection that shows the certificate it has by then", async () => {
+      temporal.tls = { caCertPath: "/tls/ca.crt" };
+      const [first, second] = [lastingWorker(), lastingWorker()];
+      createWorker.mockResolvedValueOnce(first).mockResolvedValueOnce(second);
+      const lost = told<string>();
+      const runs = told<void>();
+      host.untilHostLost.mockReturnValueOnce(lost.promise);
+      host.untilHostRuns.mockReturnValueOnce(runs.promise);
+
+      const working = startWorker();
+      await settled();
+      lost.tell("podman_unreachable");
+      await settled();
+      first.end();
+      await settled();
+
+      platformIdentity.current.mockReturnValue({
+        certificatePem: "next",
+        keyPem: "next key",
+      });
+      runs.tell();
+      await settled();
+      const [before, after] = started();
+      expect(after.connection).not.toBe(before.connection);
+      expect(NativeConnection.connect).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          tls: expect.objectContaining({
+            clientCertPair: {
+              crt: Buffer.from("next"),
+              key: Buffer.from("next key"),
+            },
+          }),
+        }),
+      );
+      expect(platformIdentity.onChange).toHaveBeenCalledTimes(1);
 
       second.end();
       await working;
