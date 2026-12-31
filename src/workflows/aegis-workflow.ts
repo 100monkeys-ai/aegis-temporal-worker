@@ -3212,6 +3212,25 @@ async function executeState(
           parent_execution_id: executionId,
         });
 
+        // A child that did not complete did not do this state's work: one
+        // superseded in its concurrency group ends `cancelled`. The state
+        // failed, as it does when the child says `failed`, so `on_failure`
+        // takes it or the run ends failed. The result key keeps the child's
+        // own answer (zaru ITEM-737). A visit made on an older worker went
+        // on from such a child, so it is repeated as it was.
+        if (
+          (childResult?.status === "cancelled" ||
+            childResult?.status === "timed_out") &&
+          visitTakes("subworkflow-not-completed", stateName, visit)
+        ) {
+          const ended = `the subworkflow '${childWorkflowId}' ended ${childResult.status}`;
+          return {
+            ...childResult,
+            status: "failed",
+            error: childResult.error ? `${ended}: ${childResult.error}` : ended,
+          };
+        }
+
         return childResult ?? {};
       } else {
         // Fire-and-forget — start child but don't wait

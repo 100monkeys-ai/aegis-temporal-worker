@@ -2259,6 +2259,97 @@ describe("aegis_workflow container orchestration behavior", () => {
     );
   });
 
+  // A blocking child that did not complete did not do its state's work
+  // (zaru ITEM-737).
+  const callsAChild = (transitions: unknown[]) =>
+    baseDefinition(
+      {
+        CHILD: {
+          kind: "Subworkflow",
+          subworkflow_id: "wf-child",
+          subworkflow_mode: "blocking",
+          transitions,
+        },
+        NOTIFY: {
+          kind: "Action",
+          action: "update_blackboard",
+          args: { note: "the child did not complete" },
+          transitions: [],
+        },
+      } as any,
+      "CHILD",
+    );
+
+  it.each([
+    ["cancelled", "superseded by exec-3"],
+    ["timed_out", "over its limit"],
+    ["failed", "state 'BUILD' failed"],
+  ])(
+    "ends the run failed when its blocking subworkflow ends %s",
+    async (status, error) => {
+      activityMocks.fetchWorkflowDefinition.mockResolvedValue(callsAChild([]));
+      groupMocks.executeChild.mockReset();
+      groupMocks.executeChild.mockResolvedValue({ status, error });
+
+      const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+      expect(result.status).toBe("failed");
+      expect(result.final_state).toBe("CHILD");
+      expect(result.error).toContain(error);
+      expect(result.blackboard?.CHILD_result?.status).toBe(status);
+      expect(activityMocks.publishEventActivity).toHaveBeenCalledWith(
+        expect.objectContaining({ event_type: "WorkflowExecutionFailed" }),
+      );
+      expect(activityMocks.publishEventActivity).not.toHaveBeenCalledWith(
+        expect.objectContaining({ event_type: "WorkflowExecutionCompleted" }),
+      );
+    },
+  );
+
+  it("takes a cancelled subworkflow's on_failure transition", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      callsAChild([{ condition: "on_failure", target: "NOTIFY" }]),
+    );
+    groupMocks.executeChild.mockReset();
+    groupMocks.executeChild.mockResolvedValue({
+      status: "cancelled",
+      error: "superseded by exec-3",
+    });
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("completed");
+    expect(result.final_state).toBe("NOTIFY");
+  });
+
+  it("ends the run completed when its blocking subworkflow completes", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(callsAChild([]));
+    groupMocks.executeChild.mockReset();
+    groupMocks.executeChild.mockResolvedValue({ status: "completed" });
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("completed");
+    expect(result.final_state).toBe("CHILD");
+  });
+
+  // Temporal repeats a run on the worker that takes it over: what an older
+  // worker went on from is gone on from again, or the run stands still.
+  it("goes on as an older worker did from a subworkflow that ended cancelled", async () => {
+    patchModel.passedBefore.add("subworkflow-not-completed:CHILD:1");
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(callsAChild([]));
+    groupMocks.executeChild.mockReset();
+    groupMocks.executeChild.mockResolvedValue({ status: "cancelled" });
+
+    try {
+      const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+      expect(result.status).toBe("completed");
+    } finally {
+      patchModel.passedBefore.clear();
+    }
+  });
+
   it("still ends the run completed when a failed ContainerRun's on_failure transition is taken", async () => {
     activityMocks.fetchWorkflowDefinition.mockResolvedValue(
       baseDefinition(
