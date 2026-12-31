@@ -33,6 +33,7 @@ import * as activities from "../activities/index.js";
 import type { PublishEventParams } from "../activities/event-activities.js";
 import { RunGroups } from "./concurrency-group.js";
 import { customTransitionTemplate } from "./custom-expression.js";
+import { misfit } from "./output-schema.js";
 import { MOST_FEEDBACK, RunTexts } from "./run-texts.js";
 import {
   CACHE_KEY_HELPERS,
@@ -1627,6 +1628,9 @@ async function runAegisWorkflow(
   // replayed as that worker sent its events and goes on so to its end, or it
   // would stand still on the worker that takes it over.
   const outlivesCancellation = workflow.patched("events-outlive-cancellation");
+  // Asked once here too: a run an older worker began ends as it would have
+  // ended there, with its output unchecked and none without a template.
+  const checksOutput = workflow.patched("checked-final-output");
   const emit = async (eventType: string, extra: any = {}) => {
     // The orchestrator takes a run's events in the order of their numbers and
     // refuses one that is ahead. So a cancelled scope, whose event would never
@@ -2312,7 +2316,7 @@ async function runAegisWorkflow(
   }
 
   const end = lastEnd as Extract<BranchEnd, { kind: "ended" }> | null;
-  let finalOutput: Record<string, any> | undefined;
+  let finalOutput: unknown;
   if (definition.output_template) {
     try {
       finalOutput = evaluateOutputTemplate(
@@ -2320,7 +2324,16 @@ async function runAegisWorkflow(
         definition.output_schema,
         blackboard,
         texts,
+        checksOutput,
       );
+      const found = checksOutput
+        ? misfit(definition.output_schema, finalOutput)
+        : undefined;
+      if (found) {
+        throw new Error(
+          `the workflow's output does not fit its output_schema: ${found}`,
+        );
+      }
     } catch (err) {
       // No state is left to fail, so the run does. An error thrown from here
       // would not end it: Temporal would ask for the same turn again.
@@ -2337,6 +2350,8 @@ async function runAegisWorkflow(
         blackboard,
       };
     }
+  } else if (checksOutput) {
+    finalOutput = effectiveOutput(end?.output);
   }
   await emit("WorkflowExecutionCompleted", {
     final_blackboard: blackboard,
@@ -3686,16 +3701,41 @@ function readDeclaredOutput(name: string, type: string, text: string): unknown {
 }
 
 /**
+ * What a state gives as its output, from the result it left on the
+ * blackboard: its `output`, which its output handler's answer has replaced
+ * (AEGIS ADR-103), a subworkflow's own final output, or the whole result of a
+ * state that has neither.
+ */
+function effectiveOutput(result: any): unknown {
+  if (result === null || typeof result !== "object") return result;
+  if (result.final_output !== undefined) return result.final_output;
+  return "output" in result ? result.output : result;
+}
+
+/**
  * Recursively walk an output_template object, rendering Handlebars leaf strings
  * against the blackboard and coercing values according to output_schema types.
+ * `checked` is false for a run that an older worker began: a text that is not
+ * the number it is declared to be is NaN there, and the texts in a list stay
+ * texts.
  */
 function evaluateOutputTemplate(
   template: Record<string, any>,
   schema: Record<string, any> | undefined,
   blackboard: Record<string, any>,
   texts: RunTexts,
+  checked: boolean,
 ): Record<string, any> {
   const { renderTemplate } = templatesOf(texts, MAX_TEXT_LENGTH);
+
+  function numeric(name: string, type: string, value: number): number {
+    if (checked && !Number.isFinite(value)) {
+      throw new Error(
+        `the workflow's output "${name}" is declared as ${type}, and its text is not a number`,
+      );
+    }
+    return value;
+  }
 
   function coerce(
     name: string,
@@ -3707,9 +3747,9 @@ function evaluateOutputTemplate(
       case "string":
         return rendered;
       case "integer":
-        return parseInt(rendered, 10);
+        return numeric(name, propSchema.type, parseInt(rendered, 10));
       case "number":
-        return parseFloat(rendered);
+        return numeric(name, propSchema.type, parseFloat(rendered));
       case "boolean":
         return rendered === "true";
       case "object":
@@ -3731,12 +3771,18 @@ function evaluateOutputTemplate(
     }
   }
 
-  function walk(node: any, schemaNode: Record<string, any> | undefined): any {
+  function walk(
+    node: any,
+    schemaNode: Record<string, any> | undefined,
+    name = "",
+  ): any {
     if (typeof node === "string") {
-      return render(node);
+      const rendered = render(node);
+      return checked ? coerce(name, rendered, schemaNode) : rendered;
     }
     if (Array.isArray(node)) {
-      return node.map((item) => walk(item, undefined));
+      const items = checked ? schemaNode?.items : undefined;
+      return node.map((item, i) => walk(item, items, `${name}/${i}`));
     }
     if (node !== null && typeof node === "object") {
       const result: Record<string, any> = {};
@@ -3749,7 +3795,7 @@ function evaluateOutputTemplate(
             ? coerce(key, rendered, propSchema)
             : rendered;
         } else {
-          result[key] = walk(value, propSchema);
+          result[key] = walk(value, propSchema, key);
         }
       }
       return result;

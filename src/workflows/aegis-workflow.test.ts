@@ -3341,7 +3341,7 @@ describe("output template evaluation", () => {
       ),
       output_template: {
         passed: "{{CHECK.stdout}}",
-        metadata: "{{{CHECK.output.stdout}}}",
+        metadata: '{"passed": {{CHECK.stdout}} }',
       },
       output_schema: {
         type: "object",
@@ -3363,6 +3363,126 @@ describe("output template evaluation", () => {
 
     expect(result.final_output?.passed).toBe(true);
     expect(typeof result.final_output?.passed).toBe("boolean");
+    expect(result.final_output?.metadata).toEqual({ passed: true });
+  });
+
+  /** A run of one step that prints `stdout`, whose workflow declares `output`. */
+  const runPrinting = (
+    stdout: string,
+    output: Pick<
+      TemporalWorkflowDefinition,
+      "output_template" | "output_schema"
+    > = {},
+  ) => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue({
+      ...baseDefinition(
+        {
+          COUNT: {
+            kind: "ContainerRun",
+            container_run_name: "count",
+            container_run_image: "alpine",
+            container_run_command: ["count"],
+            transitions: [],
+          },
+        },
+        "COUNT",
+      ),
+      ...output,
+    });
+    activityMocks.executeContainerRunActivity.mockResolvedValue({
+      exit_code: 0,
+      stdout,
+      stderr: "",
+      duration_ms: 10,
+      attempts: 1,
+    });
+    return aegis_workflow({ workflow_id: "wf-1", input: {} });
+  };
+
+  it.each([
+    [
+      "an integer that is no number",
+      { count: "{{COUNT.stdout}}" },
+      { type: "object", properties: { count: { type: "integer" } } },
+      /output "count".*integer.*not a number/,
+    ],
+    [
+      "a number that is no number",
+      { count: "{{COUNT.stdout}}" },
+      { type: "object", properties: { count: { type: "number" } } },
+      /output "count".*number.*not a number/,
+    ],
+    [
+      "a required output the template does not have",
+      { count: "{{COUNT.stdout}}" },
+      { type: "object", required: ["count", "summary"] },
+      /output_schema.*"summary"/,
+    ],
+    [
+      "an object declared where the text is a list",
+      { count: '["{{COUNT.stdout}}"]' },
+      { type: "object", properties: { count: { type: "object" } } },
+      /output_schema.*\/count.*object/,
+    ],
+  ])(
+    "ends the run failed for %s, without the text itself",
+    async (_, output_template, output_schema, sentence) => {
+      const result = await runPrinting("many-secret", {
+        output_template,
+        output_schema,
+      });
+
+      expect(result.status).toBe("failed");
+      expect(result.error).toMatch(sentence);
+      expect(result.error).not.toContain("many-secret");
+      expect(result.final_output).toBeUndefined();
+      expect(activityMocks.publishEventActivity).toHaveBeenCalledWith(
+        expect.objectContaining({
+          event_type: "WorkflowExecutionFailed",
+          error: result.error,
+        }),
+      );
+      expect(activityMocks.publishEventActivity).not.toHaveBeenCalledWith(
+        expect.objectContaining({ event_type: "WorkflowExecutionCompleted" }),
+      );
+    },
+  );
+
+  it("reads the outputs in a list as its items are declared", async () => {
+    const result = await runPrinting("7", {
+      output_template: { counts: ["{{COUNT.stdout}}", "8"] },
+      output_schema: {
+        type: "object",
+        properties: { counts: { type: "array", items: { type: "integer" } } },
+      },
+    });
+
+    expect(result.status).toBe("completed");
+    expect(result.final_output).toEqual({ counts: [7, 8] });
+  });
+
+  // Temporal replays a run on the worker that takes it over. A run that an
+  // older worker began goes on to the end that worker would have given it.
+  it("gives a run that an older worker began the end it had there", async () => {
+    patchModel.passedBefore.add("checked-final-output");
+    try {
+      const unread = await runPrinting("many", {
+        output_template: { count: "{{COUNT.stdout}}" },
+        output_schema: {
+          type: "object",
+          properties: { count: { type: "integer" } },
+          required: ["count", "summary"],
+        },
+      });
+      expect(unread.status).toBe("completed");
+      expect(unread.final_output).toEqual({ count: NaN });
+
+      const plain = await runPrinting("ok");
+      expect(plain.status).toBe("completed");
+      expect(plain.final_output).toBeUndefined();
+    } finally {
+      patchModel.passedBefore.clear();
+    }
   });
 
   it.each([
@@ -3495,7 +3615,33 @@ describe("output template evaluation", () => {
     expect(JSON.stringify(result.final_output?.report)).toBe(stdout);
   });
 
-  it("returns undefined final_output when no output_template is defined", async () => {
+  it("gives an agent's own output when no output_template is defined", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          WRITE: {
+            kind: "Agent",
+            agent: "writer",
+            input: "Write.",
+            transitions: [],
+          },
+        },
+        "WRITE",
+      ),
+    );
+    activityMocks.executeAgentActivity.mockResolvedValue({
+      status: "completed",
+      output: "Written.",
+      execution_id: "execution-1",
+    });
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("completed");
+    expect(result.final_output).toBe("Written.");
+  });
+
+  it("gives the last state's output when no output_template is defined", async () => {
     activityMocks.fetchWorkflowDefinition.mockResolvedValue(
       baseDefinition({
         BUILD: {
@@ -3518,7 +3664,14 @@ describe("output template evaluation", () => {
     const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
 
     expect(result.status).toBe("completed");
-    expect(result.final_output).toBeUndefined();
+    expect(result.final_output).toEqual(result.output.output);
+    expect(result.final_output?.stdout).toBe("ok");
+    expect(activityMocks.publishEventActivity).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event_type: "WorkflowExecutionCompleted",
+        final_output: expect.objectContaining({ stdout: "ok" }),
+      }),
+    );
   });
 
   // A template over a limit is no error the run goes on with.

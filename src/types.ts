@@ -549,10 +549,10 @@ export interface WorkflowResult {
   iterations?: number;
   final_state?: string;
   blackboard?: Record<string, any>;
-  /** Structured output produced by evaluating `output_template` against the
-   *  final blackboard. Only present when the workflow definition declares an
-   *  output_template. */
-  final_output?: Record<string, any>;
+  /** What a completed run gives: `output_template` rendered against the final
+   *  blackboard and checked against `output_schema`, or without a template the
+   *  last state's output, after its output handler (AEGIS ADR-015 D4). */
+  final_output?: any;
 }
 
 /**
