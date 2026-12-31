@@ -8938,6 +8938,40 @@ describe("a container state takes room on a server before it starts", () => {
     expect(activityMocks.giveBackStepRoomActivity).toHaveBeenCalledTimes(1);
   });
 
+  // The call to the orchestrator stands for all that a step does there: the
+  // pull of its image, its mounts, its command, and the reading of what it
+  // keeps. Whichever of them hangs, the call is what is never answered.
+  it("gives its room back at its bound when its step is never answered", async () => {
+    let now = 1_000_000;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    vi.mocked(condition).mockImplementation(async (predicate, timeout) => {
+      for (let i = 0; i < 50; i++) {
+        if (predicate()) return true;
+        await Promise.resolve();
+      }
+      if (typeof timeout === "number") now += timeout;
+      return false;
+    });
+    activityMocks.takeStepRoomActivity.mockResolvedValue({ node_id: "node-1" });
+    activityMocks.executeContainerRunActivity.mockReturnValue(
+      new Promise(() => {}),
+    );
+    define({ container_run_resources: { timeout: "60m" } });
+
+    try {
+      const result = await run();
+
+      expect(result.status).toBe("failed");
+      expect(result.error).toBe("State CHECK timed out after 3660 s");
+      expect(activityMocks.giveBackStepRoomActivity.mock.calls).toEqual([
+        [asked],
+      ]);
+    } finally {
+      clock.mockRestore();
+      vi.mocked(condition).mockImplementation(async (predicate) => predicate());
+    }
+  });
+
   it("asks for the one server that holds its unpushed image", async () => {
     const image = `sha256:${"e".repeat(64)}`;
     activityMocks.takeStepRoomActivity.mockResolvedValue({ node_id: "node-3" });
