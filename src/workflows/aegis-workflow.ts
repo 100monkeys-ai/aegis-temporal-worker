@@ -3069,11 +3069,21 @@ async function executeState(
         visit,
       );
 
-      // The step's own limit: its longest container's timeout.
+      // The step's own limit: its longest container's timeout, for each round
+      // of steps that `max_parallel` makes. The cache and artifacts of every
+      // round but the last are handled before the next one starts.
+      const stepCount = state.parallel_container_steps.length;
+      const rounds = Math.ceil(
+        stepCount / (state.parallel_container_max_parallel ?? stepCount),
+      );
+      const betweenRounds =
+        (rounds - 1) * stepFilesSeconds(state.parallel_container_steps);
       for (const step of state.parallel_container_steps) {
         const own = durationSeconds(step.resources?.timeout);
         if (own !== undefined) {
-          bound.ownLimit(own + CONTAINER_RUN_MARGIN_SECONDS);
+          bound.ownLimit(
+            own * rounds + betweenRounds + CONTAINER_RUN_MARGIN_SECONDS,
+          );
         }
       }
 
@@ -3128,6 +3138,8 @@ async function executeState(
         state_name: stateName,
         steps: renderedSteps,
         completion: state.parallel_container_completion ?? "all_succeed",
+        max_parallel: state.parallel_container_max_parallel,
+        cancel_on_failure: state.parallel_container_cancel_on_failure,
         securityContextName,
         tenant_id: (blackboard.tenant_id as string | undefined) || undefined,
         most_answered: room.answer(),

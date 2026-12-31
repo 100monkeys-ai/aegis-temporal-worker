@@ -1536,9 +1536,33 @@ export async function executeContainerRunActivity({
 }
 
 /**
+ * `Promise.allSettled` over `run` of each item, begun in their order and at
+ * most `most` at once; all at once when it is not given.
+ */
+async function allSettledInTurn<T, R>(
+  items: readonly T[],
+  most: number | undefined,
+  run: (item: T) => Promise<R>,
+): Promise<PromiseSettledResult<Awaited<R>>[]> {
+  const settled = new Array<PromiseSettledResult<Awaited<R>>>(items.length);
+  let next = 0;
+  const takeTurns = async () => {
+    while (next < items.length) {
+      const at = next++;
+      [settled[at]] = await Promise.allSettled([run(items[at])]);
+    }
+  };
+  const lines = Math.max(1, Math.min(most ?? items.length, items.length));
+  await Promise.all(Array.from({ length: lines }, takeTurns));
+  return settled;
+}
+
+/**
  * Execute multiple container steps concurrently within a single Temporal activity (ADR-050)
  *
- * Fans out via Promise.allSettled so all steps are attempted regardless of individual failures.
+ * All steps are attempted regardless of individual failures, at most `max_parallel` at once.
+ * With `cancel_on_failure` the first step that fails ends those still running, and those not
+ * started stay so; each of them is answered as failed, naming the step that failed first.
  * The completion strategy is then evaluated to determine the overall outcome:
  *   - all_succeed  — every step must exit with code 0; any non-zero exit throws
  *   - any_succeed  — at least one step must exit with code 0; all-failed throws
@@ -1553,6 +1577,8 @@ export async function executeParallelContainerRunActivity(params: {
   state_name: string;
   steps: ContainerRunConfig[];
   completion: "all_succeed" | "any_succeed" | "best_effort";
+  max_parallel?: number;
+  cancel_on_failure?: boolean;
   image_pull_policy?: string;
   securityContextName?: string;
   tenant_id?: string;
@@ -1586,53 +1612,77 @@ export async function executeParallelContainerRunActivity(params: {
 
   // The steps of one state share its call; the core tells them by name.
   const call = containerStepCall();
-  const settled = await whileBeating((signal) =>
-    Promise.allSettled(
-      params.steps.map(async (step) => {
-        const request: ExecuteContainerRunRequest = {
-          execution_id: params.execution_id,
-          state_name: params.state_name,
-          name: step.name,
-          image: step.image,
-          image_pull_policy: params.image_pull_policy,
-          command: step.command,
-          env: step.env,
-          workdir: step.workdir,
-          volumes: step.volumes,
-          resources: resourcesUntil(step.resources, params.own_time_ends_at),
-          registry_credentials: step.registry_credentials,
-          shell: step.shell ?? false,
-          max_attempts: 1,
-          tenant_id: params.tenant_id || undefined,
-          security_context_name: params.securityContextName,
-          // The run each step is placed on the network of (AEGIS ADR-169 D8).
-          workflow_execution_id: params.execution_id,
-          network: step.network,
-          cache: step.cache,
-          artifacts: step.artifacts,
-          // The step's declared user and read-only root (AEGIS ADR-087 D5,
-          // aegis-architecture ITEM-7), as the ContainerRun path sends them.
-          run_as_user: step.run_as_user,
-          read_only_root_filesystem: step.read_only_root_filesystem ?? false,
-        };
-        try {
-          const response = await aegisRuntimeClient.executeContainerRun(
-            request,
-            call,
-            signal,
-          );
-          return { name: step.name, ...response };
-        } catch (error) {
-          const isCancelled =
-            signal?.aborted || error instanceof CancelledFailure;
-          if (!isCancelled && isOver(params.own_time_ends_at)) {
-            late ??= stepFailure(error, params.own_time_ends_at);
-          }
-          throw error;
+  let failedFirst: string | undefined;
+  const others = new AbortController();
+  const failed = (name: string) => {
+    if (!params.cancel_on_failure || failedFirst !== undefined) return;
+    failedFirst = name;
+    others.abort();
+  };
+  const cancelledByOther = () =>
+    new Error(`cancelled: step '${failedFirst}' failed first`);
+  const settled = await whileBeating((signal) => {
+    const ends = !params.cancel_on_failure
+      ? signal
+      : signal
+        ? AbortSignal.any([signal, others.signal])
+        : others.signal;
+    const runStep = async (step: ContainerRunConfig) => {
+      // What happened while the step waited for its turn.
+      if (signal?.aborted) throw signal.reason;
+      if (failedFirst !== undefined) throw cancelledByOther();
+      try {
+        startsWithin(params.own_time_ends_at);
+      } catch (error) {
+        late ??= error;
+        throw error;
+      }
+      const request: ExecuteContainerRunRequest = {
+        execution_id: params.execution_id,
+        state_name: params.state_name,
+        name: step.name,
+        image: step.image,
+        image_pull_policy: params.image_pull_policy,
+        command: step.command,
+        env: step.env,
+        workdir: step.workdir,
+        volumes: step.volumes,
+        resources: resourcesUntil(step.resources, params.own_time_ends_at),
+        registry_credentials: step.registry_credentials,
+        shell: step.shell ?? false,
+        max_attempts: 1,
+        tenant_id: params.tenant_id || undefined,
+        security_context_name: params.securityContextName,
+        // The run each step is placed on the network of (AEGIS ADR-169 D8).
+        workflow_execution_id: params.execution_id,
+        network: step.network,
+        cache: step.cache,
+        artifacts: step.artifacts,
+        // The step's declared user and read-only root (AEGIS ADR-087 D5,
+        // aegis-architecture ITEM-7), as the ContainerRun path sends them.
+        run_as_user: step.run_as_user,
+        read_only_root_filesystem: step.read_only_root_filesystem ?? false,
+      };
+      try {
+        const response = await aegisRuntimeClient.executeContainerRun(
+          request,
+          call,
+          ends,
+        );
+        if (response.exit_code !== 0) failed(step.name);
+        return { name: step.name, ...response };
+      } catch (error) {
+        if (signal?.aborted || error instanceof CancelledFailure) throw error;
+        if (failedFirst !== undefined) throw cancelledByOther();
+        if (isOver(params.own_time_ends_at)) {
+          late ??= stepFailure(error, params.own_time_ends_at);
         }
-      }),
-    ),
-  );
+        failed(step.name);
+        throw error;
+      }
+    };
+    return allSettledInTurn(params.steps, params.max_parallel, runStep);
+  });
   if (late) throw late;
 
   const results = settled.map((r, i) => {

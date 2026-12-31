@@ -673,6 +673,157 @@ describe("executeContainerRunActivity", () => {
     },
   );
 
+  // AEGIS ADR-050 E6 and E17: how many steps run at once, and whether the
+  // first failure ends the others.
+  describe("for parallel steps that take turns", () => {
+    type Params = Parameters<
+      typeof activitiesModule.executeParallelContainerRunActivity
+    >[0];
+    const run = (extra: Partial<Params>) =>
+      activitiesModule.executeParallelContainerRunActivity({
+        execution_id: "wf-exec-8",
+        state_name: "TEST",
+        steps: ["a", "b", "c"].map((name) => ({
+          name,
+          image: "rust:1",
+          command: ["true"],
+        })),
+        completion: "all_succeed",
+        ...extra,
+      });
+    const started = () =>
+      executeContainerRunMock.mock.calls.map((c) => c[0].name);
+    /** A call that goes on until its signal ends it, as the client does it. */
+    const untilAborted = (signal?: AbortSignal) =>
+      new Promise<never>((_resolve, reject) => {
+        signal?.addEventListener("abort", () =>
+          reject(grpcError(1, "Cancelled on client")),
+        );
+      });
+
+    it.each([
+      [1, 1],
+      [2, 2],
+      [7, 3],
+      [undefined, 3],
+    ])(
+      "runs three steps with max_parallel %s, %i at once, in their order",
+      async (max_parallel, expected) => {
+        let running = 0;
+        let most = 0;
+        executeContainerRunMock.mockImplementation(async () => {
+          running += 1;
+          most = Math.max(most, running);
+          await new Promise((resolve) => setTimeout(resolve, 1));
+          running -= 1;
+          return ok(0);
+        });
+
+        const answer = await run({ max_parallel });
+
+        expect(most).toBe(expected);
+        expect(started()).toEqual(["a", "b", "c"]);
+        expect(answer.results.map((r) => r.name)).toEqual(["a", "b", "c"]);
+        expect(answer).toMatchObject({ overall_success: true, succeeded: 3 });
+      },
+    );
+
+    it.each([
+      ["exits non-zero", async () => ok(2), 2],
+      [
+        "has no answer",
+        async () => {
+          throw grpcError(13, "Docker error: gone");
+        },
+        1,
+      ],
+    ])(
+      "ends the others when one %s and cancel_on_failure is set",
+      async (_case, fails, exit_code) => {
+        executeContainerRunMock.mockImplementation(
+          ({ name }: { name: string }, _call: unknown, signal?: AbortSignal) =>
+            name === "a" ? fails() : untilAborted(signal),
+        );
+
+        const answer = await run({ max_parallel: 2, cancel_on_failure: true });
+
+        // "b" was running and "c" had not started.
+        expect(started()).toEqual(["a", "b"]);
+        expect(answer).toMatchObject({
+          overall_success: false,
+          succeeded: 0,
+          failed: 3,
+        });
+        const [a, b, c] = answer.results;
+        expect(a.exit_code).toBe(exit_code);
+        for (const cancelled of [b, c]) {
+          expect(cancelled.exit_code).toBe(1);
+          expect(cancelled.stderr).toContain("step 'a' failed first");
+        }
+      },
+    );
+
+    it("keeps what a step answered before another one failed", async () => {
+      executeContainerRunMock.mockImplementation(
+        async ({ name }: { name: string }) => ok(name === "b" ? 2 : 0, name),
+      );
+
+      const answer = await run({ max_parallel: 1, cancel_on_failure: true });
+
+      expect(started()).toEqual(["a", "b"]);
+      expect(answer).toMatchObject({ succeeded: 1, failed: 2 });
+      expect(answer.results[0]).toMatchObject({
+        exit_code: 0,
+        stdout: "a-stdout",
+      });
+    });
+
+    it.each([1, undefined])(
+      "runs every step after a failure without cancel_on_failure (max_parallel %s)",
+      async (max_parallel) => {
+        executeContainerRunMock.mockImplementation(
+          async ({ name }: { name: string }) => ok(name === "a" ? 2 : 0, name),
+        );
+
+        const answer = await run({ max_parallel });
+
+        expect(started()).toEqual(["a", "b", "c"]);
+        expect(answer).toMatchObject({
+          overall_success: false,
+          succeeded: 2,
+          failed: 1,
+        });
+      },
+    );
+
+    it.each([true, undefined])(
+      "starts no waiting step of a cancelled run (cancel_on_failure %s)",
+      async (cancel_on_failure) => {
+        const controller = new AbortController();
+        activityContext.current = {
+          info: {},
+          heartbeat: vi.fn(),
+          cancellationSignal: controller.signal,
+        };
+        executeContainerRunMock.mockImplementation(
+          (_request: unknown, _call: unknown, signal?: AbortSignal) =>
+            untilAborted(signal),
+        );
+        try {
+          const ended = run({ max_parallel: 1, cancel_on_failure }).catch(
+            (error: unknown) => error,
+          );
+          controller.abort(new CancelledFailure("CANCELLED"));
+
+          expect(await ended).toBeInstanceOf(CancelledFailure);
+          expect(started()).toEqual(["a"]);
+        } finally {
+          activityContext.current = undefined;
+        }
+      },
+    );
+  });
+
   // zaru ITEM-823: a state may last longer than its bound for its steps'
   // cache and artifacts. Its steps may not: without this, a step that ran
   // into its limit would be tried again in that time.
@@ -900,6 +1051,32 @@ describe("executeContainerRunActivity", () => {
       ).rejects.toMatchObject(late);
       await expect(parallel(NOW)).rejects.toMatchObject(late);
       expect(executeContainerRunMock).not.toHaveBeenCalled();
+    });
+
+    it("starts no step after it that waited for its turn", async () => {
+      executeContainerRunMock.mockImplementation(async () => {
+        vi.setSystemTime(NOW + 600_000);
+        return { exit_code: 0 };
+      });
+
+      await expect(
+        activitiesModule.executeParallelContainerRunActivity({
+          execution_id: "wf-exec-8",
+          state_name: "TEST",
+          steps: ["a", "b"].map((name) => ({
+            name,
+            image: "rust:1",
+            command: ["true"],
+          })),
+          completion: "all_succeed",
+          max_parallel: 1,
+          own_time_ends_at: NOW + 600_000,
+        }),
+      ).rejects.toMatchObject({
+        nonRetryable: true,
+        type: "ContainerStepOutOfTime",
+      });
+      expect(executeContainerRunMock).toHaveBeenCalledTimes(1);
     });
 
     it("leaves a failure before it to the activity's retries", async () => {

@@ -385,6 +385,12 @@ export interface WorkflowState {
   // ParallelContainerRun-specific fields (ADR-050)
   parallel_container_steps?: ContainerRunConfig[];
   parallel_container_completion?: "all_succeed" | "any_succeed" | "best_effort";
+  /** The most steps that run at once, started in their order (AEGIS ADR-050
+   *  E6); absent: all of them. */
+  parallel_container_max_parallel?: number;
+  /** Whether the first step that fails ends the others, as a matrix with
+   *  `fail_fast` does (AEGIS ADR-050 E17); absent: every step runs. */
+  parallel_container_cancel_on_failure?: boolean;
 
   // Subworkflow-specific (ADR-065)
   subworkflow_id?: string;

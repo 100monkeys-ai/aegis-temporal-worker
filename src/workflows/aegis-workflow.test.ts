@@ -7694,6 +7694,78 @@ describe("a state's timeout bounds its step", () => {
     );
   });
 
+  // AEGIS ADR-050 E17 item 7: steps that take turns need longer than one.
+  it.each([
+    ["all at once", 5, undefined, {}, {}, "3660 seconds"],
+    ["in three rounds", 5, 2, {}, {}, "5520 seconds"],
+    ["within its state's bound", 5, 2, { timeout: "600s" }, {}, "660 seconds"],
+    [
+      "one by one, each with artifacts",
+      2,
+      1,
+      {},
+      { artifacts: { name: "report", paths: ["/out"] } },
+      "7920 seconds",
+    ],
+  ])(
+    "gives parallel steps of 30 min the time to run %s",
+    async (_case, count, max_parallel, extra, files, startToClose) => {
+      const names = Array.from({ length: count }, (_, i) => `cell-${i}`);
+      activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+        baseDefinition(
+          {
+            TEST: {
+              kind: "ParallelContainerRun",
+              parallel_container_steps: names.map((name) => ({
+                name,
+                image: "alpine",
+                command: ["true"],
+                resources: { timeout: "30m" },
+                ...files,
+              })),
+              parallel_container_completion: "all_succeed",
+              parallel_container_max_parallel: max_parallel,
+              parallel_container_cancel_on_failure: true,
+              ...extra,
+              transitions: [],
+            },
+          } as TemporalWorkflowDefinition["states"],
+          "TEST",
+        ),
+      );
+      activityMocks.executeParallelContainerRunActivity.mockResolvedValue({
+        results: names.map((name) => ({
+          name,
+          exit_code: 0,
+          stdout: "",
+          stderr: "",
+          duration_ms: 1,
+        })),
+        completion: "all_succeed",
+        overall_success: true,
+        succeeded: count,
+        failed: 0,
+      });
+
+      const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+      expect(result.status).toBe("completed");
+      const sent =
+        activityMocks.executeParallelContainerRunActivity.mock.calls[0][0];
+      expect(sent.max_parallel).toBe(max_parallel);
+      expect(sent.cancel_on_failure).toBe(true);
+      expect(
+        activityProxyReads
+          .filter((r) => r.activity === "executeParallelContainerRunActivity")
+          .map(
+            (r) =>
+              (r.options as { startToCloseTimeout?: string })
+                .startToCloseTimeout,
+          ),
+      ).toEqual([startToClose]);
+    },
+  );
+
   // zaru ITEM-823: a step's cache is put in before it starts and read out
   // after it ended, and its artifacts are read and sent after it ended. That
   // is not the step's own time, which its state's bound still holds.
