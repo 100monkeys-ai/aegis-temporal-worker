@@ -1629,7 +1629,7 @@ async function runAegisWorkflow(
   // would stand still on the worker that takes it over.
   const outlivesCancellation = workflow.patched("events-outlive-cancellation");
   // Asked once here too: a run an older worker began ends as it would have
-  // ended there, with its output unchecked and none without a template.
+  // ended there, with its output unchecked.
   const checksOutput = workflow.patched("checked-final-output");
   const emit = async (eventType: string, extra: any = {}) => {
     // The orchestrator takes a run's events in the order of their numbers and
@@ -2350,8 +2350,6 @@ async function runAegisWorkflow(
         blackboard,
       };
     }
-  } else if (checksOutput) {
-    finalOutput = effectiveOutput(end?.output);
   }
   await emit("WorkflowExecutionCompleted", {
     final_blackboard: blackboard,
@@ -3698,18 +3696,6 @@ function readDeclaredOutput(name: string, type: string, text: string): unknown {
     );
   }
   return value;
-}
-
-/**
- * What a state gives as its output, from the result it left on the
- * blackboard: its `output`, which its output handler's answer has replaced
- * (AEGIS ADR-103), a subworkflow's own final output, or the whole result of a
- * state that has neither.
- */
-function effectiveOutput(result: any): unknown {
-  if (result === null || typeof result !== "object") return result;
-  if (result.final_output !== undefined) return result.final_output;
-  return "output" in result ? result.output : result;
 }
 
 /**

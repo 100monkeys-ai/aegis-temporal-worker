@@ -3476,10 +3476,6 @@ describe("output template evaluation", () => {
       });
       expect(unread.status).toBe("completed");
       expect(unread.final_output).toEqual({ count: NaN });
-
-      const plain = await runPrinting("ok");
-      expect(plain.status).toBe("completed");
-      expect(plain.final_output).toBeUndefined();
     } finally {
       patchModel.passedBefore.clear();
     }
@@ -3615,33 +3611,7 @@ describe("output template evaluation", () => {
     expect(JSON.stringify(result.final_output?.report)).toBe(stdout);
   });
 
-  it("gives an agent's own output when no output_template is defined", async () => {
-    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
-      baseDefinition(
-        {
-          WRITE: {
-            kind: "Agent",
-            agent: "writer",
-            input: "Write.",
-            transitions: [],
-          },
-        },
-        "WRITE",
-      ),
-    );
-    activityMocks.executeAgentActivity.mockResolvedValue({
-      status: "completed",
-      output: "Written.",
-      execution_id: "execution-1",
-    });
-
-    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
-
-    expect(result.status).toBe("completed");
-    expect(result.final_output).toBe("Written.");
-  });
-
-  it("gives the last state's output when no output_template is defined", async () => {
+  it("returns undefined final_output when no output_template is defined", async () => {
     activityMocks.fetchWorkflowDefinition.mockResolvedValue(
       baseDefinition({
         BUILD: {
@@ -3664,14 +3634,7 @@ describe("output template evaluation", () => {
     const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
 
     expect(result.status).toBe("completed");
-    expect(result.final_output).toEqual(result.output.output);
-    expect(result.final_output?.stdout).toBe("ok");
-    expect(activityMocks.publishEventActivity).toHaveBeenCalledWith(
-      expect.objectContaining({
-        event_type: "WorkflowExecutionCompleted",
-        final_output: expect.objectContaining({ stdout: "ok" }),
-      }),
-    );
+    expect(result.final_output).toBeUndefined();
   });
 
   // A template over a limit is no error the run goes on with.
