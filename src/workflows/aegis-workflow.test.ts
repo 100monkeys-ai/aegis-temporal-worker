@@ -53,6 +53,17 @@ const { sleepMock } = vi.hoisted(() => ({
   }),
 }));
 
+/**
+ * The run's own limit (ADR-015, Update of 2026-12-23): the timer the run
+ * starts with, in milliseconds. It is reached only when a test says so.
+ */
+const { runLimit } = vi.hoisted(() => ({
+  runLimit: {
+    waits: [] as number[],
+    reach: undefined as (() => void) | undefined,
+  },
+}));
+
 /** The agent's run limit as the workflow reads it; 1,800 s unless a test says otherwise. */
 const { agentRunLimitSecondsMock } = vi.hoisted(() => ({
   agentRunLimitSecondsMock: vi.fn(async () => 1800),
@@ -160,7 +171,15 @@ vi.mock("@temporalio/workflow", () => ({
     taskQueue: "aegis-agents",
     ...historyModel,
   })),
-  sleep: sleepMock,
+  // Every other timer of a run is far shorter than the shortest run limit
+  // these tests set, one hour.
+  sleep: (ms: number | string) =>
+    typeof ms === "number" && ms >= 3_600_000
+      ? new Promise<void>((resolve) => {
+          runLimit.waits.push(ms);
+          runLimit.reach = resolve;
+        })
+      : sleepMock(ms),
   isCancellation: vi.fn(
     (error: unknown) => (error as Error)?.name === "CancelledFailure",
   ),
@@ -6893,6 +6912,10 @@ describe("an Action state runs the workflow's own operation", () => {
     });
 
     function deployDefinition(environment?: string) {
+      return { ...deployStates(environment), timeout: "288000s" };
+    }
+
+    function deployStates(environment?: string) {
       return baseDefinition(
         {
           DEPLOY: {
@@ -6942,6 +6965,7 @@ describe("an Action state runs the workflow's own operation", () => {
         deployDefinition("production"),
       );
       activityMocks.awaitHostActionApprovalActivity.mockResolvedValue(entered);
+      const before = Date.now();
       activityMocks.runHostActionActivity
         .mockResolvedValueOnce(waiting(5))
         .mockResolvedValueOnce(awaitingReview)
@@ -6961,10 +6985,18 @@ describe("an Action state runs the workflow's own operation", () => {
         expect(call[0]).toEqual({
           workflow_execution_id: "exec-123",
           action: "environment_enter",
-          args: {},
+          args: { run_ends_at: expect.any(String) },
           state_name: "DEPLOY",
           tenant_id: "tenant-a",
         });
+        // The end the run's own timer holds it to, the same at every ask: the
+        // orchestrator refuses a wait that would outlast it.
+        const endsAt = Date.parse(call[0].args.run_ends_at);
+        expect(endsAt).toBeGreaterThanOrEqual(before + 80 * 3_600_000);
+        expect(endsAt).toBeLessThanOrEqual(Date.now() + 80 * 3_600_000);
+        expect(call[0].args).toEqual(
+          activityMocks.runHostActionActivity.mock.calls[0][0].args,
+        );
       }
       expect(
         activityMocks.awaitHostActionApprovalActivity,
@@ -7929,6 +7961,208 @@ describe("a state's timeout bounds its step", () => {
     expect(scopeCancels).toHaveLength(0);
     expect(result.status).toBe("completed");
     expect(result.output).toEqual({ response: "no", timeout: true });
+  });
+});
+
+// AEGIS ADR-015, Update of 2026-12-23 (ITEM-828): a run is bounded as a
+// whole, by its workflow's `timeout` or six hours. At the bound every branch
+// is cancelled, no transition takes it, and the run fails saying so.
+describe("a run's timeout bounds the run", () => {
+  beforeEach(() => {
+    for (const fn of Object.values(activityMocks)) fn.mockReset();
+    for (const fn of Object.values(terminalActivityMocks)) fn.mockReset();
+    activityMocks.publishEventActivity.mockResolvedValue(undefined);
+    scopeCancels.length = 0;
+    runLimit.waits.length = 0;
+    runLimit.reach = undefined;
+    // A cancelled scope refuses the waits inside it, as Temporal's does.
+    vi.mocked(condition).mockImplementation(async (predicate) => {
+      if (scopeCancels.length > 0) throw new Error("Workflow cancelled");
+      return predicate();
+    });
+  });
+
+  afterEach(() => {
+    vi.mocked(condition).mockImplementation(async (predicate) => predicate());
+  });
+
+  function step(
+    name: string,
+    extra: Record<string, unknown> = {},
+  ): TemporalWorkflowDefinition["states"][string] {
+    return {
+      kind: "ContainerRun",
+      container_run_name: name,
+      container_run_image: "alpine:3",
+      container_run_command: ["true"],
+      transitions: [],
+      ...extra,
+    } as TemporalWorkflowDefinition["states"][string];
+  }
+
+  const exited = (exit_code: number) => ({
+    exit_code,
+    stdout: "",
+    stderr: "",
+    duration_ms: 1,
+    attempts: 1,
+  });
+
+  /**
+   * A step still running when the run reaches its limit. It is cut by the
+   * cancellation; a run that never cancels it sees it fail instead.
+   */
+  async function runsPastTheLimit(): Promise<never> {
+    for (let i = 0; i < 1000; i++) await Promise.resolve();
+    runLimit.reach?.();
+    for (let i = 0; i < 200; i++) await Promise.resolve();
+    if (scopeCancels.length > 0) return new Promise<never>(() => {});
+    throw new Error("the step was never cancelled");
+  }
+
+  function eventsOf(type: string): any[] {
+    return activityMocks.publishEventActivity.mock.calls
+      .map((call) => call[0])
+      .filter((event) => event.event_type === type);
+  }
+
+  it.each([
+    ["six hours when the workflow sets none", undefined, 21_600_000],
+    ["a declared 2h", "2h", 7_200_000],
+    ["a declared 273600s, longer than the default", "273600s", 273_600_000],
+  ])("gives a run %s", async (_case, timeout, expected) => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue({
+      ...baseDefinition({ A: step("A") }, "A"),
+      ...(timeout === undefined ? {} : { timeout }),
+    });
+    activityMocks.executeContainerRunActivity.mockResolvedValue(exited(0));
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(runLimit.waits).toEqual([expected]);
+    expect(result.status).toBe("completed");
+    expect(scopeCancels).toHaveLength(0);
+  });
+
+  // A run begun on a worker that had no such bound has no timer for it in
+  // its history, and a replay that asked for one would stop the run where it
+  // stands. Such a run keeps no limit; every run begun since has it.
+  it("starts no timer in a run that began before the bound existed", async () => {
+    patchModel.passedBefore.add("run-limit");
+    try {
+      activityMocks.fetchWorkflowDefinition.mockResolvedValue({
+        ...baseDefinition({ A: step("A") }, "A"),
+        timeout: "2h",
+      });
+      activityMocks.executeContainerRunActivity.mockResolvedValue(exited(0));
+
+      const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+      expect(runLimit.waits).toEqual([]);
+      expect(result.status).toBe("completed");
+    } finally {
+      patchModel.passedBefore.delete("run-limit");
+    }
+  });
+
+  it("cancels the run at its limit and fails it, past the state's on_failure", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue({
+      ...baseDefinition(
+        {
+          WORK: step("WORK", {
+            transitions: [
+              { condition: "on_success", target: "DONE" },
+              { condition: "on_failure", target: "RECOVER" },
+            ],
+          }),
+          DONE: step("DONE"),
+          RECOVER: step("RECOVER"),
+        },
+        "WORK",
+      ),
+      timeout: "2h",
+    });
+    activityMocks.executeContainerRunActivity.mockImplementation(
+      async (params: { name: string }) =>
+        params.name === "WORK" ? runsPastTheLimit() : exited(0),
+    );
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(scopeCancels).toHaveLength(1);
+    expect(result.status).toBe("failed");
+    expect(result.error).toBe("Run timed out after 7200 s");
+    const failed = eventsOf("WorkflowExecutionFailed");
+    expect(failed).toHaveLength(1);
+    expect(failed[0].error).toBe("Run timed out after 7200 s");
+    expect(
+      eventsOf("WorkflowStateEntered").map((event) => event.state_name),
+    ).toEqual(["WORK"]);
+    expect(eventsOf("WorkflowExecutionCompleted")).toHaveLength(0);
+  });
+
+  it("destroys the run's ephemeral workspace when the limit is reached", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue({
+      ...baseDefinition({ WORK: step("WORK") }, "WORK"),
+      spec_storage: { workspace: { storage_class: "ephemeral" } },
+    });
+    activityMocks.createEphemeralWorkspaceActivity.mockResolvedValue({
+      volume_id: "vol-1",
+      remote_path: "/vol-1",
+    });
+    activityMocks.destroyWorkspaceVolumeActivity.mockResolvedValue(undefined);
+    activityMocks.executeContainerRunActivity.mockImplementation(
+      runsPastTheLimit,
+    );
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.error).toBe("Run timed out after 21600 s");
+    expect(activityMocks.destroyWorkspaceVolumeActivity).toHaveBeenCalledTimes(
+      1,
+    );
+  });
+
+  it("keeps the reason of a branch that had already failed the run", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          A: step("A"),
+          LINT: step("LINT", { needs: ["A"] }),
+          TEST: step("TEST", { needs: ["A"] }),
+        },
+        "A",
+      ),
+    );
+    activityMocks.executeContainerRunActivity.mockImplementation(
+      async (params: { name: string }) => {
+        if (params.name === "TEST") return runsPastTheLimit();
+        return exited(params.name === "LINT" ? 1 : 0);
+      },
+    );
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("failed");
+    expect(result.error).toContain("state 'LINT' failed");
+    expect(result.error).toContain("; Run timed out after 21600 s");
+    expect(eventsOf("WorkflowExecutionFailed")).toHaveLength(1);
+  });
+
+  it("leaves a run that ended inside its limit as it ended", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition({ A: step("A") }, "A"),
+    );
+    activityMocks.executeContainerRunActivity.mockResolvedValue(exited(0));
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+    expect(runLimit.reach).toBeDefined();
+    runLimit.reach?.();
+    for (let i = 0; i < 50; i++) await Promise.resolve();
+
+    expect(result.status).toBe("completed");
+    expect(scopeCancels).toHaveLength(0);
+    expect(eventsOf("WorkflowExecutionFailed")).toHaveLength(0);
   });
 });
 

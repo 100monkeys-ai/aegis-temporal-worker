@@ -231,6 +231,10 @@ export interface TemporalWorkflowDefinition {
   /** Maximum total state transitions before the workflow terminates.
    *  Default: 50. Ceiling: 100. */
   max_total_transitions?: number;
+  /** The longest a run of this workflow may take, from its first state, in
+   *  seconds (`"7200s"`). Default: 6 hours. No ceiling (AEGIS ADR-015, Update
+   *  of 2026-12-23). */
+  timeout?: string;
   /** JSON Schema describing the workflow's final output shape (ADR-092). */
   output_schema?: Record<string, any>;
   /** Handlebars template object evaluated against the final blackboard to produce

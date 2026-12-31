@@ -468,6 +468,13 @@ const IMAGE_BUILD_HEARTBEAT_TIMEOUT = "2 minutes";
 export const STATE_TIMEOUT_DEFAULT_SECONDS = 3600;
 
 /**
+ * A run's bound when its workflow sets no `timeout`: six hours, GitHub
+ * Actions' own default (AEGIS ADR-015, Update of 2026-12-23, item 2). Wide
+ * until p95 data on run durations exists.
+ */
+const RUN_TIMEOUT_DEFAULT_SECONDS = 21600;
+
+/**
  * A state's bound. A declared `timeout` is the bound, exactly. An omitted one
  * is the larger of STATE_TIMEOUT_DEFAULT_SECONDS and the step's own limit,
  * which the step reports once it knows it (an agent's run limit is read by an
@@ -1264,12 +1271,15 @@ const ENVIRONMENT_ENTER = "environment_enter";
  * refused. Each wait is the workflow's own, and the run asks again after it.
  * Answers nothing once the run is in, else the failed state's output, so its
  * on_failure transition takes it. The orchestrator refuses the state's steps
- * itself until the run is in.
+ * itself until the run is in. It is told when the run's own limit ends the
+ * run, and refuses a wait that would outlast it (AEGIS ADR-015, Update of
+ * 2026-12-23).
  */
 async function enterEnvironment(
   stateName: string,
   executionId: string,
   blackboard: Blackboard,
+  runEndsAt: string,
 ): Promise<any> {
   const tenantId = (blackboard.tenant_id as string | undefined) || undefined;
   const scope = {
@@ -1293,7 +1303,7 @@ async function enterEnvironment(
       const answer = await runHostActionActivity({
         ...scope,
         action: ENVIRONMENT_ENTER,
-        args: {},
+        args: { run_ends_at: runEndsAt },
         state_name: stateName,
       });
       if (answer.ok) return undefined;
@@ -1986,7 +1996,12 @@ async function runAegisWorkflow(
           // state's is held or started, and outside its timeout.
           const refused =
             state.environment && visitTakes("environment", stateName, visit)
-              ? await enterEnvironment(stateName, executionId, blackboard)
+              ? await enterEnvironment(
+                stateName,
+                executionId,
+                blackboard,
+                runEndsAt,
+              )
               : undefined;
           if (refused) {
             await emit("WorkflowStateEntered", { state_name: stateName });
@@ -2198,6 +2213,47 @@ async function runAegisWorkflow(
   // They run in one scope, which a supersession in a concurrency group cancels.
   const runScope = new CancellationScope();
   groups.cancelsOnSupersession(runScope);
+
+  // The run's own bound (AEGIS ADR-015, Update of 2026-12-23): a timer from
+  // the run's first state, so the wait for its concurrency group above does
+  // not count. It is a timer of the run and not Temporal's execution timeout,
+  // which would end the run with no event, reason or cleanup. At the bound
+  // every branch is cancelled, and the run fails whatever a branch makes of
+  // the cancellation; a failure a branch had already ended on stays first.
+  const runLimitSeconds = definition.timeout
+    ? parseTimeout(definition.timeout)
+    : RUN_TIMEOUT_DEFAULT_SECONDS;
+  const runEndsAt = new Date(
+    Date.now() + runLimitSeconds * 1000,
+  ).toISOString();
+  const runLimit = { running: true, reached: false };
+  // A run begun before this bound existed has no such timer in its history,
+  // and Temporal refuses a replay that asks for one. It keeps no limit.
+  const runLimitTimer = workflow.patched("run-limit")
+    ? sleep(runLimitSeconds * 1000)
+    : new Promise<void>(() => {});
+  void runLimitTimer.then(
+    () => {
+      if (!runLimit.running) return;
+      runLimit.reached = true;
+      const earlier = firstFailure?.result;
+      const earlierReason = earlier?.error ?? earlier?.output?.error;
+      const reason = `Run timed out after ${runLimitSeconds} s`;
+      firstFailure = {
+        kind: "failed",
+        state: firstFailure?.state ?? null,
+        result: {
+          status: "failed",
+          error: earlierReason ? `${earlierReason}; ${reason}` : reason,
+          final_state: earlier?.final_state,
+          blackboard,
+        },
+      };
+      runScope.cancel();
+    },
+    // The run itself was cancelled, and its timer with it.
+    () => {},
+  );
   try {
     await runScope.run(async () => {
       branches.push(runBranch(definition.initial_state));
@@ -2208,8 +2264,9 @@ async function runAegisWorkflow(
       }
     });
   } catch (err) {
-    if (groups.supersededBy === undefined) throw err;
+    if (groups.supersededBy === undefined && !runLimit.reached) throw err;
   } finally {
+    runLimit.running = false;
     // The run has ended, however it ended: a cancellation that the scope
     // rethrows passes through here too (ADR-087 D4, ITEM-104).
     await destroyWorkspace();
