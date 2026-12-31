@@ -7445,8 +7445,13 @@ describe("an Action state runs the workflow's own operation", () => {
 // on 2026-12-18 waited out all ten minutes). A publish's own deadline is
 // 30 s, so its attempt is given a minute: a lost or stuck attempt is
 // retried in about a minute, not ten.
+//
+// Execution daee1f83 (2026-12-31): the orchestrator was slow for a minute,
+// which three attempts do not outlast, and a run that has lost an event fails.
+// So the attempts are bounded by time and not by number, and that time also
+// bounds the wait for a worker that takes the activity.
 describe("publishEventActivity's activity options", () => {
-  it("bounds an attempt at one minute, with retries", () => {
+  it("bounds an attempt at one minute, and all of them by time, not by number", () => {
     const reads = activityProxyReads.filter(
       (read) => read.activity === "publishEventActivity",
     );
@@ -7459,7 +7464,8 @@ describe("publishEventActivity's activity options", () => {
         `publishEventActivity is taken from a proxy with ${JSON.stringify(options)}`,
       ).toEqual({
         startToCloseTimeout: "1 minute",
-        retry: { maximumAttempts: 3 },
+        scheduleToCloseTimeout: "15 minutes",
+        retry: { initialInterval: "1 second", maximumInterval: "30 seconds" },
       });
     }
   });

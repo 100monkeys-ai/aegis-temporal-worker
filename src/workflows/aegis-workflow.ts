@@ -667,12 +667,18 @@ const {
  * it then rather than after the ten minutes the other activities are given.
  * Execution eea94d78's first publish never finished (2026-12-19), and five
  * runs of 2026-12-18 each waited out ten minutes for a retry that succeeded.
+ *
+ * The attempts are bounded by time and not by number. A run fails when one of
+ * its events is given up, and three attempts are over after about a minute of
+ * a slow orchestrator, or after seconds of one that refuses connections while
+ * it is replaced. The same time bounds the wait for a worker to take the
+ * activity, which has no other limit. A refusal that no retry changes still
+ * ends it at once. Temporal does not compare these options on replay.
  */
 const { publishEventActivity } = proxyActivities<typeof activities>({
   startToCloseTimeout: "1 minute",
-  retry: {
-    maximumAttempts: 3,
-  },
+  scheduleToCloseTimeout: "15 minutes",
+  retry: { initialInterval: "1 second", maximumInterval: "30 seconds" },
 });
 
 const workspaceActivities = proxyActivities<{
