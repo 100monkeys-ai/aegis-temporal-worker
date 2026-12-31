@@ -3089,6 +3089,54 @@ describe("the texts a run renders", () => {
     expect(asked.env.PART).toHaveLength(part.length);
   });
 
+  it("asks for one number for a repeated step, whatever texts stand beside the long one", async () => {
+    patchModel.passedBefore.add("templates-within-limits:1");
+    stepWithText();
+    const marks: string[] = [];
+    patchModel.asked = (mark) => marks.push(mark);
+
+    try {
+      await aegis_workflow({
+        workflow_id: "wf-1",
+        input: { part: "x".repeat(1.5 * MIB + 1) },
+      });
+    } finally {
+      patchModel.asked = undefined;
+    }
+
+    const asked = marks.filter((mark) =>
+      mark.startsWith("templates-within-limits"),
+    );
+    expect([...new Set(asked)]).toEqual(["templates-within-limits:1"]);
+  });
+
+  it("refuses the long text of the step after a repeated one", async () => {
+    patchModel.passedBefore.add("templates-within-limits:1");
+    const state = (name: string, target?: string) => ({
+      kind: "ContainerRun" as const,
+      container_run_name: name,
+      container_run_image: "alpine",
+      container_run_command: ["true"],
+      container_run_env: { PART: "{{input.part}}", INTENT_INPUTS: "{}" },
+      transitions: target ? [{ condition: "always" as const, target }] : [],
+    });
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition({ BUILD: state("build", "NEXT"), NEXT: state("next") }),
+    );
+
+    const result = await aegis_workflow({
+      workflow_id: "wf-1",
+      input: { part: "x".repeat(1.5 * MIB + 1) },
+    });
+
+    expect(result.status).toBe("failed");
+    expect(result.error).toContain(`larger than ${1.5 * MIB} bytes`);
+    const names = activityMocks.executeContainerRunActivity.mock.calls.map(
+      ([asked]) => asked.name,
+    );
+    expect(names).toEqual(["build"]);
+  });
+
   it("asks for no mark while its texts are within the limits", async () => {
     stepWithText();
     const marks: string[] = [];
@@ -8549,6 +8597,7 @@ describe("aegis_workflow needs: fan-out and fan-in", () => {
     afterEach(() => patchModel.passedBefore.clear());
 
     it("go out in several messages, and the run ends completed", async () => {
+      sleepMock.mockClear();
       const { result, names, most, waits } = await run({
         PART: "{{input.part}}",
         INTENT_INPUTS: "{}",
@@ -8557,7 +8606,10 @@ describe("aegis_workflow needs: fan-out and fan-in", () => {
       expect(result.status).toBe("completed");
       expect(names.sort()).toEqual([...NAMES, "START"]);
       expect(most).toBeLessThanOrEqual(3 * MIB);
-      expect(waits).toHaveLength(2);
+      // The third of the large ones waits. Its timer begins the next task,
+      // where the fourth finds room beside it and asks for no mark.
+      expect(waits).toEqual(["request-waits:4"]);
+      expect(sleepMock).toHaveBeenCalledTimes(1);
     });
 
     it("count the run's input that a step gets by itself", async () => {

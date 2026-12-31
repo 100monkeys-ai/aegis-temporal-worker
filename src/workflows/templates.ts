@@ -81,6 +81,9 @@ export class TemplateUse {
   /** What their texts weigh as they are sent. */
   weighs = 0;
   refused?: TemplateRefused;
+  /** The number of the refusal they are repeated under, for a run that an
+   *  older worker took past them. */
+  repeatedAs?: number;
 
   /** Their texts weigh at most `most` bytes. Without limits, for a text that
    *  was rendered before and is only repeated. */

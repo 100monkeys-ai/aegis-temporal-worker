@@ -38,7 +38,7 @@ export class RunTexts {
     try {
       return renderWithinLimits(template, context, noEscape, use, helpers);
     } catch (err) {
-      if (!(err instanceof TemplateRefused) || this.refuses()) throw err;
+      if (!(err instanceof TemplateRefused) || this.refuses(use)) throw err;
       return renderWithinLimits(
         template,
         context,
@@ -76,9 +76,18 @@ export class RunTexts {
    * run whose texts are within the limits asks for no mark. The mark has the
    * refusal's number, as one shared by the whole run would be found at its
    * first refusals too, once a later one had left it.
+   *
+   * Texts that are used together are refused together: once one of `use` is
+   * over a limit, each later one meets that same refusal. So they keep its
+   * number while they are repeated, and one long text among a step's texts
+   * counts once. With a number of their own, the texts beside a repeated one
+   * would ask for marks the older worker's step never had.
    */
-  private refuses(): boolean {
-    this.refusals += 1;
-    return workflow.patched(`templates-within-limits:${this.refusals}`);
+  private refuses(use?: TemplateUse): boolean {
+    if (use?.repeatedAs === undefined) this.refusals += 1;
+    const number = use?.repeatedAs ?? this.refusals;
+    const refused = workflow.patched(`templates-within-limits:${number}`);
+    if (!refused && use) use.repeatedAs = number;
+    return refused;
   }
 }
