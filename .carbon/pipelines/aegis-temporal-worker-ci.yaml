@@ -92,7 +92,8 @@ spec:
         command:
           - |
             set -u
-            cp -a /workspace/. /src/ && cd /src
+            cp -a /workspace/. /src/
+            cd /src
             status=0
             if npm ci; then
               npm run lint || status=1
@@ -128,7 +129,8 @@ spec:
         command:
           - |
             set -eu
-            cp -a /workspace/. /src/ && cd /src
+            cp -a /workspace/. /src/
+            cd /src
             npm ci
             npm test
         volumes:

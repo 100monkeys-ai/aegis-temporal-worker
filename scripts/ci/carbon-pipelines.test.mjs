@@ -97,6 +97,19 @@ function keys(text, indent, start) {
 
 const states = (name) => keys(lines(pipeline(name)), 6, /^    states:\s*$/).map(([k]) => k);
 
+// Under `set -e` a command in front of `&&` may fail without ending the
+// script: a step whose copy of the tree failed on one file went on in a folder
+// without its files, and failed later with a sentence about another thing
+// (aegis-architecture ITEM-566). So the copy stands on a line of its own.
+test("no step copies its tree in front of &&", () => {
+  for (const file of readdirSync(join(root, ".carbon/pipelines"))) {
+    const hidden = lines(`.carbon/pipelines/${file}`)
+      .map((line) => line.trim())
+      .filter((line) => line.startsWith("cp ") && line.includes("&&"));
+    assert.deepEqual(hidden, [], file);
+  }
+});
+
 test(".carbon/pipelines holds the two pipelines and nothing else", () => {
   const files = readdirSync(join(root, ".carbon/pipelines")).sort();
   assert.deepEqual(files, [`${CI}.yaml`, `${SECURITY}.yaml`]);
