@@ -950,6 +950,37 @@ describe("AegisRuntimeClient.executeContainerRun", () => {
     expect(request.tenant_id).toBe("u-test");
   });
 
+  it("names the tenant whose patterns are asked for or stored", async () => {
+    const answers = vi.fn((_req: any, _meta: any, cb: any) => {
+      cb(null, { patterns: [], pattern_id: "p-1" });
+    });
+    mocks.runtimeCtorMock.mockImplementation(function () {
+      return {
+        QueryCortexPatterns: answers,
+        StoreCortexPattern: answers,
+        close: mocks.closeMock,
+        waitForReady: readyChannel,
+      };
+    });
+
+    const { aegisRuntimeClient } = await import("./client.js");
+    await aegisRuntimeClient.queryCortexPatterns({
+      error_signature: "e",
+      tenant_id: "u-test",
+    });
+    await aegisRuntimeClient.storeCortexPattern({
+      error_signature: "e",
+      solution_approach: "a",
+      tenant_id: "u-test",
+    });
+
+    expect(answers).toHaveBeenCalledTimes(2);
+    for (const [request, meta] of answers.mock.calls) {
+      expect(request.tenant_id).toBe("u-test");
+      expect(meta.entries).toContainEqual(["x-tenant-id", "u-test"]);
+    }
+  });
+
   it("sends no tenant header when the request names no tenant", async () => {
     const executeContainerRunMock = vi.fn((_req: any, _meta: any, cb: any) => {
       cb(null, {

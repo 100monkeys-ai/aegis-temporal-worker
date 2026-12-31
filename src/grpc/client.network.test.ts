@@ -432,6 +432,9 @@ afterAll(() => {
   (dns.promises as any).lookup = systemLookup;
 });
 
+/** What a pattern query names: an error, and whose patterns. */
+const QUERY = { error_signature: "e", tenant_id: "tenant-a" };
+
 const orchestratorHandlers = (label: string): Handlers => ({
   QueryCortexPatterns: (_call: any, cb: grpc.sendUnaryData<any>) =>
     cb(null, { patterns: [] }),
@@ -512,7 +515,7 @@ describe("the orchestrator's pod replaced under a kept client", () => {
       expect(
         (
           await within(
-            client.queryCortexPatterns({ error_signature: "e" }),
+            client.queryCortexPatterns(QUERY),
             5_000,
             "warm-up",
           )
@@ -546,7 +549,7 @@ describe("the orchestrator's pod replaced under a kept client", () => {
       const bUpMs = await bUp!;
       await sleep(1_000); // Temporal's first retry interval.
       const nextUnary = await within(
-        client.queryCortexPatterns({ error_signature: "e" }),
+        client.queryCortexPatterns(QUERY),
         config.grpc.connectTimeoutMs,
         "next queryCortexPatterns",
       );
@@ -573,7 +576,7 @@ describe("the orchestrator's pod replaced under a kept client", () => {
       expect(
         (
           await within(
-            client.queryCortexPatterns({ error_signature: "e" }),
+            client.queryCortexPatterns(QUERY),
             5_000,
             "warm-up",
           )
@@ -617,7 +620,7 @@ describe("the orchestrator's pod replaced under a kept client", () => {
       expect(
         (
           await within(
-            client.queryCortexPatterns({ error_signature: "e" }),
+            client.queryCortexPatterns(QUERY),
             5_000,
             "warm-up",
           )
@@ -634,7 +637,7 @@ describe("the orchestrator's pod replaced under a kept client", () => {
       expectRetryableUnavailable((first as any).error);
 
       const second = await within(
-        client.queryCortexPatterns({ error_signature: "e" }),
+        client.queryCortexPatterns(QUERY),
         connectTimeoutMs + 1_000,
         "queryCortexPatterns with no server",
       );
@@ -702,7 +705,7 @@ describe("a failed wait for a connection", () => {
     const closeSpy = vi.spyOn(first, "close");
 
     const failed = await within(
-      client.queryCortexPatterns({ error_signature: "e" }),
+      client.queryCortexPatterns(QUERY),
       connectTimeoutMs + 2_000,
       "queryCortexPatterns with the name unresolvable",
     );

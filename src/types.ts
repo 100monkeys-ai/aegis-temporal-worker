@@ -1002,6 +1002,8 @@ export interface JudgeResult {
  * Request to query Cortex for patterns
  */
 export interface QueryCortexRequest {
+  /** Whose patterns are asked for. */
+  tenant_id: string;
   error_signature: string;
   limit?: number;
 }
@@ -1029,6 +1031,8 @@ export interface QueryCortexResponse {
  * Field names match proto StoreCortexPatternRequest
  */
 export interface StoreCortexPatternRequest {
+  /** Whose pattern it is. */
+  tenant_id: string;
   error_signature: string;
   error_type?: string;
   error_message?: string;

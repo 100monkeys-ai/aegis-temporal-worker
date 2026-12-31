@@ -800,6 +800,7 @@ class AegisRuntimeClient {
     const token = await getServiceToken();
     const meta = new grpc.Metadata();
     if (token) meta.add("authorization", `Bearer ${token}`);
+    meta.add("x-tenant-id", request.tenant_id);
     await this.waitForChannel("QueryCortexPatterns");
     return new Promise((resolve, reject) => {
       this.client.QueryCortexPatterns(
@@ -830,6 +831,7 @@ class AegisRuntimeClient {
     const token = await getServiceToken();
     const meta = new grpc.Metadata();
     if (token) meta.add("authorization", `Bearer ${token}`);
+    meta.add("x-tenant-id", request.tenant_id);
     await this.waitForChannel("StoreCortexPattern");
     return new Promise((resolve, reject) => {
       this.client.StoreCortexPattern(
