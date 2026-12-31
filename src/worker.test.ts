@@ -46,6 +46,15 @@ vi.mock("./observability/metrics.js", () => ({
   instrumentActivity: (_name: string, fn: unknown) => fn,
 }));
 
+const { host } = vi.hoisted(() => ({
+  host: {
+    hostLoss: vi.fn<() => Promise<string | undefined>>(),
+    untilHostLost: vi.fn<() => Promise<string | undefined>>(),
+    untilHostRuns: vi.fn<() => Promise<void>>(),
+  },
+}));
+vi.mock("./host.js", () => host);
+
 vi.mock("./logger.js", () => ({
   logger: { info: vi.fn(), error: vi.fn(), warn: vi.fn(), debug: vi.fn() },
 }));
@@ -57,7 +66,7 @@ import {
 import { NativeConnection } from "@temporalio/worker";
 import { startPlatform } from "./platform/client.js";
 import { START_RETRY_MS, startupView } from "./startup.js";
-import { startWorker } from "./worker.js";
+import { ENDS_WITHIN_MS, startWorker } from "./worker.js";
 
 /** The options of each worker started, in order. */
 const started = () =>
@@ -73,6 +82,9 @@ describe("startWorker", () => {
     createWorker.mockImplementation(async () => ({
       run: vi.fn(async () => {}),
     }));
+    host.hostLoss.mockReset().mockResolvedValue(undefined);
+    host.untilHostLost.mockReset().mockReturnValue(new Promise(() => {}));
+    host.untilHostRuns.mockReset().mockResolvedValue(undefined);
   });
 
   afterEach(() => {
@@ -162,6 +174,105 @@ describe("startWorker", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  // aegis-architecture ITEM-362: a server without its container engine took
+  // steps from Temporal and failed each of them.
+  describe("on a server that cannot run a container", () => {
+    /** A worker that runs until it is shut down and its work has ended. */
+    function lastingWorker() {
+      let end = () => {};
+      const ended = new Promise<void>((resolve) => {
+        end = resolve;
+      });
+      return {
+        run: vi.fn(() => ended),
+        shutdown: vi.fn(),
+        getState: vi.fn(() => "RUNNING"),
+        end: () => end(),
+      };
+    }
+
+    /** A promise the test settles. */
+    function told<T>() {
+      let tell: (value: T) => void = () => {};
+      const promise = new Promise<T>((resolve) => {
+        tell = resolve;
+      });
+      return { promise, tell };
+    }
+
+    const settled = () => vi.advanceTimersByTimeAsync(0);
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("stops taking work, says why, and takes it again once the server can", async () => {
+      const [first, second] = [lastingWorker(), lastingWorker()];
+      createWorker.mockResolvedValueOnce(first).mockResolvedValueOnce(second);
+      const lost = told<string>();
+      const runs = told<void>();
+      host.untilHostLost.mockReturnValueOnce(lost.promise);
+      host.untilHostRuns.mockReturnValueOnce(runs.promise);
+
+      const working = startWorker();
+      await settled();
+      expect(startupView()).toEqual({ ready: true });
+
+      lost.tell("podman_unreachable");
+      await settled();
+      expect(first.shutdown).toHaveBeenCalledTimes(1);
+      expect(startupView()).toEqual({
+        ready: false,
+        waiting_for: "this server to run containers again: podman_unreachable",
+      });
+      first.end();
+      await settled();
+      expect(createWorker).toHaveBeenCalledTimes(1);
+
+      runs.tell();
+      await settled();
+      expect(createWorker).toHaveBeenCalledTimes(2);
+      expect(second.run).toHaveBeenCalledTimes(1);
+      expect(startupView()).toEqual({ ready: true });
+
+      second.end();
+      await working;
+    });
+
+    it("takes no work at its start either", async () => {
+      host.hostLoss.mockResolvedValue("fuse_daemon_unreachable");
+      const runs = told<void>();
+      host.untilHostRuns.mockReturnValueOnce(runs.promise);
+
+      const working = startWorker();
+      await settled();
+      expect(createWorker).not.toHaveBeenCalled();
+      expect(startupView().ready).toBe(false);
+
+      runs.tell();
+      await working;
+      expect(createWorker).toHaveBeenCalledTimes(1);
+    });
+
+    // Two workers on one queue at a time are not known to be allowed, and the
+    // process that starts anew has none.
+    it("ends, to be started again, when work from before does not end", async () => {
+      createWorker.mockResolvedValueOnce(lastingWorker());
+      host.untilHostLost.mockResolvedValueOnce("podman_unreachable");
+
+      const outcome = expect(startWorker()).rejects.toThrow(
+        "did not end within 60 s",
+      );
+      await vi.advanceTimersByTimeAsync(ENDS_WITHIN_MS);
+      await outcome;
+      expect(createWorker).toHaveBeenCalledTimes(1);
+    });
   });
 
   it("does not start as a build host whose node is not named", async () => {

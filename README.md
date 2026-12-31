@@ -157,6 +157,12 @@ with `waiting_for` naming what the start waits on: the database, the platform
 certificate or Temporal. The worker waits up to 5 minutes for each, then exits
 with the reason.
 
+The worker also stops taking work, and `/health` answers the same way, while
+the orchestrator at `AEGIS_ORCHESTRATOR_URL` says on `/health/ready` that this
+server cannot run containers. It asks every 10 seconds, waits without a limit,
+and takes work again once the orchestrator is ready. Work in hand is cancelled
+as at any stop of the worker.
+
 ## Project Structure
 
 ```markdown

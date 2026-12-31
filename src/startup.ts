@@ -23,6 +23,13 @@ export function startupView(): { ready: boolean; waiting_for?: string } {
 /** Called once every queue's worker is made, just before they poll. */
 export function markReady(): void {
   ready = true;
+  waitingFor = undefined;
+}
+
+/** The worker takes no work until `what`; markReady ends it. */
+export function markWaiting(what: string): void {
+  ready = false;
+  waitingFor = what;
 }
 
 function reasonOf(error: unknown): string {
@@ -52,8 +59,7 @@ export async function waitFor<T>(
       return answer;
     } catch (error) {
       const reason = reasonOf(error);
-      ready = false;
-      waitingFor = what;
+      markWaiting(what);
       if (Date.now() >= deadline) {
         throw new Error(
           `${what} was not ready within ${limit_seconds} s: ${reason}`,
