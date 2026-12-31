@@ -3403,6 +3403,44 @@ describe("output template evaluation", () => {
       expect.objectContaining({ template: "{{NONEXISTENT.output.value}}" }),
     );
   });
+
+  // AEGIS DEC-31 c2 (CLAUSE-473): a template calls only the helpers the worker
+  // registers, and reaches nothing through an object's prototype. Either
+  // answers the error placeholder.
+  it("refuses a helper the worker does not register and a read of an object's prototype", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue({
+      ...baseDefinition({
+        BUILD: {
+          kind: "ContainerRun",
+          container_run_name: "build",
+          container_run_image: "rust:1.75",
+          container_run_command: ["cargo", "build"],
+          transitions: [],
+        },
+      }),
+      output_template: {
+        registered: "{{upper BUILD.stdout}}",
+        unregistered: "{{shell BUILD.stdout}}",
+        prototype: "{{constructor.constructor}}",
+      },
+    });
+    activityMocks.executeContainerRunActivity.mockResolvedValue({
+      exit_code: 0,
+      stdout: "build-ok",
+      stderr: "",
+      duration_ms: 100,
+      attempts: 1,
+    });
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("completed");
+    expect(result.final_output?.registered).toBe("BUILD-OK");
+    expect(result.final_output?.unregistered).toMatch(
+      /^\{\{ ERROR: .+ \}\}$/s,
+    );
+    expect(result.final_output?.prototype).toMatch(/^\{\{ ERROR: .+ \}\}$/s);
+  });
 });
 
 describe("ContainerRunStateResult shape", () => {
