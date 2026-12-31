@@ -2858,6 +2858,191 @@ describe("output handler wiring", () => {
   });
 });
 
+describe("the texts a run renders", () => {
+  const MIB = 1024 * 1024;
+
+  beforeEach(() => {
+    for (const fn of Object.values(activityMocks)) {
+      fn.mockReset();
+    }
+    for (const fn of Object.values(terminalActivityMocks)) {
+      fn.mockReset();
+    }
+    activityMocks.publishEventActivity.mockResolvedValue(undefined);
+    activityMocks.executeContainerRunActivity.mockResolvedValue({
+      exit_code: 0,
+      stdout: "ok",
+      stderr: "",
+      duration_ms: 10,
+      attempts: 1,
+    });
+  });
+
+  afterEach(() => patchModel.passedBefore.clear());
+
+  function stepWithText() {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition({
+        BUILD: {
+          kind: "ContainerRun",
+          container_run_name: "build",
+          container_run_image: "alpine",
+          container_run_command: ["true"],
+          container_run_env: { PART: "{{input.part}}" },
+          transitions: [],
+        },
+      }),
+    );
+  }
+
+  it("asks for a step whose texts are within the limit", async () => {
+    stepWithText();
+    const part = "x".repeat(1.5 * MIB - 1000);
+
+    const result = await aegis_workflow({
+      workflow_id: "wf-1",
+      input: { part },
+    });
+
+    expect(result.status).toBe("completed");
+    const [asked] = activityMocks.executeContainerRunActivity.mock.calls[0];
+    expect(asked.env.PART).toHaveLength(part.length);
+  });
+
+  it("ends the run failed before a step whose texts are over the limit is asked for", async () => {
+    stepWithText();
+
+    const result = await aegis_workflow({
+      workflow_id: "wf-1",
+      input: { part: "x".repeat(1.5 * MIB + 1) },
+    });
+
+    expect(result.status).toBe("failed");
+    expect(result.error).toContain(`larger than ${1.5 * MIB} bytes`);
+    expect(activityMocks.executeContainerRunActivity).not.toHaveBeenCalled();
+  });
+
+  it("repeats a step an older worker already asked for", async () => {
+    patchModel.passedBefore.add("templates-within-limits:1");
+    stepWithText();
+    const part = "x".repeat(1.5 * MIB + 1);
+
+    const result = await aegis_workflow({
+      workflow_id: "wf-1",
+      input: { part },
+    });
+
+    expect(result.status).toBe("completed");
+    const [asked] = activityMocks.executeContainerRunActivity.mock.calls[0];
+    expect(asked.env.PART).toHaveLength(part.length);
+  });
+
+  it("asks for no mark while its texts are within the limits", async () => {
+    stepWithText();
+    const marks: string[] = [];
+    patchModel.asked = (mark) => marks.push(mark);
+
+    try {
+      await aegis_workflow({ workflow_id: "wf-1", input: { part: "x" } });
+    } finally {
+      patchModel.asked = undefined;
+    }
+
+    expect(
+      marks.filter((mark) => mark.startsWith("templates-within-limits")),
+    ).toEqual([]);
+  });
+
+  it("ends the run failed when a feedback that holds itself grows over the limit", async () => {
+    const state = (target: string) => ({
+      kind: "Action" as const,
+      action: "update_blackboard",
+      transitions: [
+        {
+          condition: "always" as const,
+          target,
+          feedback: "{{{default human.feedback 'x'}}}".repeat(20),
+        },
+      ],
+    });
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition({ A: state("B"), B: state("A") }, "A"),
+    );
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    // 20, 400, 8000, 160000 characters, and then too many.
+    expect(result.status).toBe("failed");
+    expect(result.error).toContain(`larger than ${MIB} bytes`);
+    expect(result.iterations).toBe(5);
+    expect(result.blackboard?.human?.feedback).toHaveLength(160_000);
+  });
+
+  it("holds what one update_blackboard state writes to a limit", async () => {
+    const write = (keys: number) => ({
+      A: {
+        kind: "Action" as const,
+        action: "update_blackboard",
+        args: Object.fromEntries(
+          Array.from({ length: keys }, (_, i) => [`k${i}`, "{{input.part}}"]),
+        ),
+        transitions: [],
+      },
+    });
+    const input = { part: "x".repeat(MIB / 4) };
+
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(write(3), "A"),
+    );
+    const within = await aegis_workflow({ workflow_id: "wf-1", input });
+    expect(within.status).toBe("completed");
+
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(write(5), "A"),
+    );
+    const over = await aegis_workflow({ workflow_id: "wf-1", input });
+    expect(over.status).toBe("failed");
+    expect(over.error).toContain("update_blackboard");
+    expect(over.blackboard?.k0).toBeUndefined();
+  });
+
+  it("holds what the update_blackboard states of a run keep to a limit", async () => {
+    // Ten states each write a text; written to one key, only the last is kept.
+    const states = (key: (i: number) => string) =>
+      Object.fromEntries(
+        Array.from({ length: 10 }, (_, i) => [
+          `S${i}`,
+          {
+            kind: "Action" as const,
+            action: "update_blackboard",
+            args: { [key(i)]: "{{input.part}}" },
+            transitions:
+              i < 9
+                ? [{ condition: "always" as const, target: `S${i + 1}` }]
+                : [],
+          },
+        ]),
+      );
+    const input = { part: "x".repeat(MIB - 1000) };
+
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(states(() => "same"), "S0"),
+    );
+    const within = await aegis_workflow({ workflow_id: "wf-1", input });
+    expect(within.status).toBe("completed");
+
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        states((i) => `k${i}`),
+        "S0",
+      ),
+    );
+    const over = await aegis_workflow({ workflow_id: "wf-1", input });
+    expect(over.status).toBe("failed");
+    expect(over.error).toContain("update_blackboard");
+  });
+});
+
 describe("output template evaluation", () => {
   beforeEach(() => {
     for (const fn of Object.values(activityMocks)) {
@@ -2980,6 +3165,136 @@ describe("output template evaluation", () => {
     expect(typeof result.final_output?.passed).toBe("boolean");
   });
 
+  it.each([
+    ["object", "not json", /output "report".*object.*not JSON/],
+    ["array", "", /output "report".*array.*not JSON/],
+    [
+      "array",
+      "[".repeat(101) + "]".repeat(101),
+      /output "report".*more than 100 levels/,
+    ],
+  ])(
+    "ends the run failed when an output declared as %s cannot be read",
+    async (type, stdout, sentence) => {
+      activityMocks.fetchWorkflowDefinition.mockResolvedValue({
+        ...baseDefinition(
+          {
+            REPORT: {
+              kind: "ContainerRun",
+              container_run_name: "report",
+              container_run_image: "alpine",
+              container_run_command: ["report"],
+              transitions: [],
+            },
+          },
+          "REPORT",
+        ),
+        output_template: { report: "{{{REPORT.output.stdout}}}" },
+        output_schema: {
+          type: "object",
+          properties: { report: { type } },
+        },
+      });
+      activityMocks.executeContainerRunActivity.mockResolvedValue({
+        exit_code: 0,
+        stdout,
+        stderr: "",
+        duration_ms: 10,
+        attempts: 1,
+      });
+
+      const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+      expect(result.status).toBe("failed");
+      expect(result.error).toMatch(sentence);
+      expect(result.final_output).toBeUndefined();
+      expect(activityMocks.publishEventActivity).toHaveBeenCalledWith(
+        expect.objectContaining({
+          event_type: "WorkflowExecutionFailed",
+          error: result.error,
+        }),
+      );
+      expect(activityMocks.publishEventActivity).not.toHaveBeenCalledWith(
+        expect.objectContaining({ event_type: "WorkflowExecutionCompleted" }),
+      );
+    },
+  );
+
+  it("repeats the end an older worker gave a declared output of more levels", async () => {
+    patchModel.passedBefore.add("declared-output-levels");
+    const stdout = "[".repeat(101) + "]".repeat(101);
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue({
+      ...baseDefinition(
+        {
+          REPORT: {
+            kind: "ContainerRun",
+            container_run_name: "report",
+            container_run_image: "alpine",
+            container_run_command: ["report"],
+            transitions: [],
+          },
+        },
+        "REPORT",
+      ),
+      output_template: { report: "{{{REPORT.output.stdout}}}" },
+      output_schema: {
+        type: "object",
+        properties: { report: { type: "array" } },
+      },
+    });
+    activityMocks.executeContainerRunActivity.mockResolvedValue({
+      exit_code: 0,
+      stdout,
+      stderr: "",
+      duration_ms: 10,
+      attempts: 1,
+    });
+
+    try {
+      const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+      expect(result.status).toBe("completed");
+      expect(JSON.stringify(result.final_output?.report)).toBe(stdout);
+    } finally {
+      patchModel.passedBefore.clear();
+    }
+  });
+
+  it("reads a declared output of 100 levels", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue({
+      ...baseDefinition(
+        {
+          REPORT: {
+            kind: "ContainerRun",
+            container_run_name: "report",
+            container_run_image: "alpine",
+            container_run_command: ["report"],
+            transitions: [],
+          },
+        },
+        "REPORT",
+      ),
+      output_template: { report: "{{{REPORT.output.stdout}}}" },
+      output_schema: {
+        type: "object",
+        properties: { report: { type: "array" } },
+      },
+    });
+    const stdout = "[".repeat(100) + "]".repeat(100);
+    activityMocks.executeContainerRunActivity.mockResolvedValue({
+      exit_code: 0,
+      stdout,
+      stderr: "",
+      duration_ms: 10,
+      attempts: 1,
+    });
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("completed");
+    expect(JSON.stringify(result.final_output?.report)).toBe(stdout);
+  });
+
   it("returns undefined final_output when no output_template is defined", async () => {
     activityMocks.fetchWorkflowDefinition.mockResolvedValue(
       baseDefinition({
@@ -3004,6 +3319,50 @@ describe("output template evaluation", () => {
 
     expect(result.status).toBe("completed");
     expect(result.final_output).toBeUndefined();
+  });
+
+  // A template over a limit is no error the run goes on with.
+  it("fails the run whose state has a template over a limit, with its sentence", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          NOTE: {
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "{{> note}}" },
+            transitions: [],
+          },
+        },
+        "NOTE",
+      ),
+    );
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("failed");
+    expect(JSON.stringify(result)).toContain("a template stands alone");
+  });
+
+  it("says in the output what an output_template over a limit is refused for", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue({
+      ...baseDefinition(
+        {
+          NOTE: {
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "x" },
+            transitions: [],
+          },
+        },
+        "NOTE",
+      ),
+      output_template: { note: "{{note}}", parts: "{{> note}}" },
+    });
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("completed");
+    expect(result.final_output?.parts).toMatch(/^\{\{ ERROR: .+stands alone \}\}$/s);
   });
 
   // AEGIS DEC-31 c3 (CLAUSE-474): rendering is strict, so a missing key fails

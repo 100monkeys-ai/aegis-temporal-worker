@@ -11,7 +11,6 @@ import {
   isCancellation,
 } from "@temporalio/workflow";
 import type { ActivityProxyOptions } from "@temporalio/workflow";
-import Handlebars from "handlebars";
 import type {
   WorkflowResult,
   Blackboard,
@@ -34,6 +33,8 @@ import * as activities from "../activities/index.js";
 import type { PublishEventParams } from "../activities/event-activities.js";
 import { RunGroups } from "./concurrency-group.js";
 import { customTransitionTemplate } from "./custom-expression.js";
+import { MOST_FEEDBACK, RunTexts } from "./run-texts.js";
+import { MAX_TEXT_LENGTH, TemplateRefused, TemplateUse } from "./templates.js";
 import {
   buildHostQueue,
   buildHostWaitSeconds,
@@ -52,6 +53,7 @@ import {
   fitted,
   jsonBytes,
   lastPart,
+  MOST_SENT,
   once,
   SendingRoom,
 } from "../step-outputs.js";
@@ -258,6 +260,7 @@ async function withStateServices<T>(
   blackboard: Blackboard,
   executionId: string,
   bound: StateBound,
+  texts: RunTexts,
   step: () => Promise<T>,
   taskQueue?: string,
 ): Promise<T> {
@@ -267,6 +270,7 @@ async function withStateServices<T>(
     state_name: stateName,
     tenant_id: (blackboard.tenant_id as string | undefined) || undefined,
   };
+  const { renderTemplate } = templatesOf(texts);
   const services = state.services.map((service) => ({
     name: service.name,
     image: renderTemplate(service.image, blackboard),
@@ -665,41 +669,6 @@ function sharedVolumeSizeMb(sizeLimitBytes: number | undefined): number {
   return Math.ceil(sizeLimitBytes / (1024 * 1024));
 }
 
-// Register Handlebars helpers (idempotent if registered multiple times in sandbox)
-Handlebars.registerHelper("length", (value: any) => {
-  if (Array.isArray(value)) return value.length;
-  if (typeof value === "string") return value.length;
-  if (typeof value === "object" && value !== null)
-    return Object.keys(value).length;
-  return 0;
-});
-Handlebars.registerHelper("upper", (str: string) => (str || "").toUpperCase());
-Handlebars.registerHelper("lower", (str: string) => (str || "").toLowerCase());
-Handlebars.registerHelper("trim", (str: string) => (str || "").trim());
-// ADR-031: additional helpers for blackboard context hydration
-Handlebars.registerHelper("json", (value: any) => JSON.stringify(value));
-Handlebars.registerHelper("first_line", (str: string) =>
-  (str || "").split("\n")[0].trim(),
-);
-Handlebars.registerHelper("default", (value: any, fallback: any) =>
-  value !== null && value !== undefined && value !== "" ? value : fallback,
-);
-Handlebars.registerHelper("keys", (obj: any) => {
-  let target = obj;
-  // If the value is a JSON string, parse it first
-  if (typeof target === "string") {
-    try {
-      target = JSON.parse(target);
-    } catch {
-      return "[]";
-    }
-  }
-  if (target && typeof target === "object" && !Array.isArray(target)) {
-    return JSON.stringify(Object.keys(target));
-  }
-  return "[]";
-});
-
 /**
  * The keys the `update_blackboard` action never writes: each is set by the
  * interpreter when the blackboard is built (`repository` when the run holds
@@ -916,6 +885,7 @@ function writeBlackboard(
   values: Record<string, string>,
   blackboard: Blackboard,
   stateNames: readonly string[],
+  texts: RunTexts,
 ): { status: "success"; exit_code: 0; updated: string[] } {
   const keys = Object.keys(values);
   for (const key of keys) {
@@ -929,6 +899,7 @@ function writeBlackboard(
       );
     }
   }
+  texts.keep(values);
   for (const key of keys) {
     blackboard[key] = values[key];
   }
@@ -1060,6 +1031,7 @@ async function runImageBuildStep(
   bound: StateBound,
   buildHost: RunBuildHost,
   room: SendingRoom,
+  texts: RunTexts,
   visit: number,
   taskQueue?: string,
 ): Promise<any> {
@@ -1073,6 +1045,7 @@ async function runImageBuildStep(
   if (visitTakes("image-build-wait", stateName, visit)) {
     bound.mayWait(IMAGE_BUILD_TURN_WAIT_SECONDS + IMAGE_BUILD_MARGIN_SECONDS);
   }
+  const { renderTemplate } = templatesOf(texts);
   const render = (text: string) => renderTemplate(text, blackboard);
   const buildArgs: Record<string, string> = {};
   for (const [k, v] of Object.entries(build.build_args ?? {})) {
@@ -1609,6 +1582,7 @@ async function runAegisWorkflow(
   // after the other: an event waits until the one before it was answered.
   let lastEvent: Promise<void> | undefined;
   const room = new SendingRoom(workflowInfo);
+  const texts = new RunTexts();
   // Asked once, before the run's first event: a run an older worker began is
   // replayed as that worker sent its events and goes on so to its end, or it
   // would stand still on the worker that takes it over.
@@ -1790,7 +1764,7 @@ async function runAegisWorkflow(
     spec: { group: string; cancel_in_progress?: boolean },
     stateName?: string,
   ): Promise<boolean> => {
-    const group = renderTemplate(spec.group, blackboard);
+    const group = templatesOf(texts).renderTemplate(spec.group, blackboard);
     if (group.trim() === "") {
       throw new Error(
         `the concurrency group "${spec.group}" renders empty against the run's input`,
@@ -2006,6 +1980,7 @@ async function runAegisWorkflow(
             // AEGIS ADR-174 D6: a state that uses an unpushed image runs, with
             // its services, on the host that built it, so room is asked for
             // there.
+            const { renderTemplate } = templatesOf(texts);
             const buildQueue = buildHostQueue(
               stateName,
               stateImageTexts(state, (text) =>
@@ -2035,6 +2010,7 @@ async function runAegisWorkflow(
                   blackboard,
                   executionId,
                   bound,
+                  texts,
                   () =>
                     executeState(
                       state,
@@ -2042,6 +2018,7 @@ async function runAegisWorkflow(
                       blackboard,
                       emit,
                       room,
+                      texts,
                       executionId,
                       humanSignal,
                       Object.keys(definition.states),
@@ -2139,6 +2116,7 @@ async function runAegisWorkflow(
           state.transitions,
           stateOutput,
           blackboard,
+          texts,
         );
         // A failed step none of whose transitions matched ends the run failed,
         // as a terminal one does above.
@@ -2159,7 +2137,10 @@ async function runAegisWorkflow(
               : {};
           blackboard.human = {
             ...human,
-            feedback: renderTemplate(taken.feedback, blackboard),
+            feedback: templatesOf(texts, MOST_FEEDBACK).renderTemplate(
+              taken.feedback,
+              blackboard,
+            ),
           };
         }
 
@@ -2243,13 +2224,32 @@ async function runAegisWorkflow(
   }
 
   const end = lastEnd as Extract<BranchEnd, { kind: "ended" }> | null;
-  const finalOutput = definition.output_template
-    ? evaluateOutputTemplate(
+  let finalOutput: Record<string, any> | undefined;
+  if (definition.output_template) {
+    try {
+      finalOutput = evaluateOutputTemplate(
         definition.output_template,
         definition.output_schema,
         blackboard,
-      )
-    : undefined;
+        texts,
+      );
+    } catch (err) {
+      // No state is left to fail, so the run does. An error thrown from here
+      // would not end it: Temporal would ask for the same turn again.
+      const error = err instanceof Error ? err.message : String(err);
+      await emit("WorkflowExecutionFailed", {
+        error,
+        final_blackboard: blackboard,
+      });
+      return {
+        status: "failed",
+        error,
+        iterations: iterationCount,
+        final_state: end?.state ?? undefined,
+        blackboard,
+      };
+    }
+  }
   await emit("WorkflowExecutionCompleted", {
     final_blackboard: blackboard,
     final_output: finalOutput,
@@ -2296,6 +2296,7 @@ async function executeState(
   blackboard: Blackboard,
   emit: (eventType: string, extra?: any) => Promise<void>,
   room: SendingRoom,
+  texts: RunTexts,
   executionId: string,
   humanSignal: HumanSignal,
   stateNames: readonly string[],
@@ -2305,6 +2306,8 @@ async function executeState(
   buildHost: RunBuildHost = {},
   visit = 1,
 ): Promise<any> {
+  const { renderTemplate, renderTemplateRaw, renderCommandElement } =
+    templatesOf(texts);
   switch (state.kind) {
     case "Agent":
       if (!state.agent || !state.input)
@@ -2566,7 +2569,7 @@ async function executeState(
         args[k] = renderTemplate(String(v), blackboard);
       }
       if (state.action === "update_blackboard") {
-        return writeBlackboard(args, blackboard, stateNames);
+        return writeBlackboard(args, blackboard, stateNames, texts);
       }
       if (state.action === IMAGE_ACTION) {
         return await runImageGenerateStep(args, executionId, blackboard);
@@ -2675,7 +2678,14 @@ async function executeState(
 
         let taken = inputTransitions.length === 0;
         for (const t of inputTransitions) {
-          if (await evaluateCondition(t, { response: hr }, blackboard)) {
+          if (
+            await evaluateCondition(
+              t,
+              { response: hr },
+              blackboard,
+              templatesOf(texts).renderTemplate,
+            )
+          ) {
             taken = true;
             break;
           }
@@ -3199,6 +3209,7 @@ async function executeState(
         bound,
         buildHost,
         room,
+        texts,
         visit,
         taskQueue,
       );
@@ -3214,9 +3225,11 @@ async function evaluateTransitions(
   transitions: TransitionRule[],
   stateOutput: any,
   blackboard: Blackboard,
+  texts: RunTexts,
 ): Promise<TransitionRule | null> {
+  const { renderTemplate } = templatesOf(texts);
   for (const t of transitions) {
-    if (await evaluateCondition(t, stateOutput, blackboard)) {
+    if (await evaluateCondition(t, stateOutput, blackboard, renderTemplate)) {
       return t;
     }
   }
@@ -3317,6 +3330,7 @@ async function evaluateCondition(
   t: TransitionRule,
   output: any,
   bb: Blackboard,
+  renderTemplate: Render,
 ): Promise<boolean> {
   const resolvedExitCode =
     typeof output?.exit_code === "number"
@@ -3417,7 +3431,8 @@ async function evaluateCondition(
           renderTemplate(tmpl, { ...bb, state_output: output }).trim() ===
           "true"
         );
-      } catch {
+      } catch (err) {
+        if (err instanceof TemplateRefused) throw err;
         // If custom handlebar evaluation throws, we assume false to prevent FSM crash
         return false;
       }
@@ -3426,82 +3441,104 @@ async function evaluateCondition(
   }
 }
 
+/** Renders a template against a blackboard. */
+type Render = (tmpl: string, ctx: any) => string;
+
 /**
- * The blackboard's template engine (AEGIS DEC-31 c3, CLAUSE-474): templates
- * compile in strict mode, so a missing key in a value expression (the typo
- * `{{GENRATE.output}}`) fails instead of rendering empty. A path read as a
- * helper's parameter (`{{#if human.feedback}}`, `{{default X.y "n/a"}}`) reads
- * a missing step as undefined, as the orchestrator's strict Handlebars does,
- * so optional values stay testable: handlebars.js strict mode alone reads
- * such a path without a null check and throws a TypeError. Its helpers are
- * the ones registered above.
+ * The renderers for templates that are used together, such as those of one
+ * step: their texts together weigh at most `most` bytes.
  */
-type TemplateCompiler = new (...args: any[]) => {
-  nameLookup(parent: unknown, name: string, type?: string): unknown;
-};
-const strictTemplates = Handlebars.create();
-strictTemplates.registerHelper(Handlebars.helpers);
-{
-  const env = strictTemplates as unknown as {
-    JavaScriptCompiler: TemplateCompiler;
+function templatesOf(texts: RunTexts, most = MOST_SENT) {
+  const use = new TemplateUse(most);
+
+  /**
+   * Render a blackboard template strictly. A template that fails (a missing
+   * key, or bad syntax) answers the error placeholder `{{ ERROR: <error> }}`
+   * and logs the error with its template, so the workflow goes on with a
+   * visible failure instead of crashing or silently blanking (AEGIS DEC-31 c3;
+   * ADR-031 "Error Handling Strategy"). A template over a limit throws
+   * {@link TemplateRefused}, which fails its state.
+   */
+  const renderStrict = (tmpl: string, ctx: any, noEscape: boolean): string => {
+    // Expose the full context under a `blackboard` key so workflow YAML templates
+    // can reference state results via either `{{EXECUTE_CODE.output.stdout}}` or
+    // `{{blackboard.EXECUTE_CODE.output.stdout}}`.
+    const enrichedCtx = { ...ctx, blackboard: ctx };
+    try {
+      return texts.render(tmpl, enrichedCtx, noEscape, use);
+    } catch (err) {
+      if (err instanceof TemplateRefused) throw err;
+      const error = err instanceof Error ? err.message : String(err);
+      workflow.log.error("Template rendering failed", { template: tmpl, error });
+      return `{{ ERROR: ${error} }}`;
+    }
   };
-  const Base = env.JavaScriptCompiler;
-  class NullSafeLookupCompiler extends Base {
-    nameLookup(parent: unknown, name: string, type?: string): unknown {
-      const lookup = super.nameLookup(parent, name, type);
-      if (type !== "context" && type !== "data") return lookup;
-      return ["(", parent, " != null ? ", lookup, " : undefined)"];
+
+  const renderTemplate: Render = (tmpl, ctx) => renderStrict(tmpl, ctx, false);
+
+  /**
+   * Render a template whose output never reaches HTML or a shell: a container
+   * env value (an env map entry) or an argv-mode command element (an argv array
+   * entry). Handlebars' default HTML-escaping would turn `&`, `<`, `>`, quotes,
+   * backticks and `=` into entities there, corrupting the value and protecting
+   * nothing (zaru ITEM-1467). Shell-mode command elements (ADR-050 `sh -c`) keep
+   * renderTemplate.
+   */
+  const renderTemplateRaw: Render = (tmpl, ctx) =>
+    renderStrict(tmpl, ctx, true);
+
+  /** A container command element: raw in argv mode, as today in shell mode. */
+  const renderCommandElement = (
+    tmpl: string,
+    ctx: any,
+    shell: boolean,
+  ): string =>
+    shell ? renderTemplate(tmpl, ctx) : renderTemplateRaw(tmpl, ctx);
+
+  return { renderTemplate, renderTemplateRaw, renderCommandElement };
+}
+
+/** How many levels a declared output may have. */
+const MAX_OUTPUT_LEVELS = 100;
+
+/** Whether lists and objects stand at most `most` deep inside each other in
+ *  `value`. It goes no deeper itself. */
+function hasLevelsWithin(value: unknown, most: number): boolean {
+  let level: unknown[] = [value];
+  for (let levels = 0; ; levels++) {
+    const holders = level.filter(
+      (node): node is object => node !== null && typeof node === "object",
+    );
+    if (holders.length === 0) return true;
+    if (levels === most) return false;
+    level = [];
+    for (const holder of holders) {
+      for (const child of Object.values(holder)) level.push(child);
     }
   }
-  // Child programs (block bodies) compile with the same class.
-  (
-    NullSafeLookupCompiler.prototype as unknown as { compiler: unknown }
-  ).compiler = NullSafeLookupCompiler;
-  env.JavaScriptCompiler = NullSafeLookupCompiler;
 }
 
-/**
- * Render a blackboard template strictly. A template that fails (a missing
- * key, or bad syntax) answers the error placeholder `{{ ERROR: <error> }}`
- * and logs the error with its template, so the workflow goes on with a
- * visible failure instead of crashing or silently blanking (AEGIS DEC-31 c3;
- * ADR-031 "Error Handling Strategy").
- */
-function renderStrict(tmpl: string, ctx: any, noEscape: boolean): string {
-  // Expose the full context under a `blackboard` key so workflow YAML templates
-  // can reference state results via either `{{EXECUTE_CODE.output.stdout}}` or
-  // `{{blackboard.EXECUTE_CODE.output.stdout}}`.
-  const enrichedCtx = { ...ctx, blackboard: ctx };
+/** The list or object that the output `name` is declared to be. Its text comes
+ *  from the run's steps, so it is not quoted in the error. */
+function readDeclaredOutput(name: string, type: string, text: string): unknown {
+  let value: unknown;
   try {
-    return strictTemplates.compile(tmpl, { strict: true, noEscape })(
-      enrichedCtx,
+    value = JSON.parse(text);
+  } catch {
+    throw new Error(
+      `the workflow's output "${name}" is declared as ${type}, and its text is not JSON`,
     );
-  } catch (err) {
-    const error = err instanceof Error ? err.message : String(err);
-    workflow.log.error("Template rendering failed", { template: tmpl, error });
-    return `{{ ERROR: ${error} }}`;
   }
-}
-
-function renderTemplate(tmpl: string, ctx: any): string {
-  return renderStrict(tmpl, ctx, false);
-}
-
-/**
- * Render a template whose output never reaches HTML or a shell: a container
- * env value (an env map entry) or an argv-mode command element (an argv array
- * entry). Handlebars' default HTML-escaping would turn `&`, `<`, `>`, quotes,
- * backticks and `=` into entities there, corrupting the value and protecting
- * nothing (zaru ITEM-1467). Shell-mode command elements (ADR-050 `sh -c`) keep
- * renderTemplate.
- */
-function renderTemplateRaw(tmpl: string, ctx: any): string {
-  return renderStrict(tmpl, ctx, true);
-}
-
-/** A container command element: raw in argv mode, as today in shell mode. */
-function renderCommandElement(tmpl: string, ctx: any, shell: boolean): string {
-  return shell ? renderTemplate(tmpl, ctx) : renderTemplateRaw(tmpl, ctx);
+  // A run that an older worker ended with such an output is replayed as it was.
+  if (
+    !hasLevelsWithin(value, MAX_OUTPUT_LEVELS) &&
+    workflow.patched("declared-output-levels")
+  ) {
+    throw new Error(
+      `the workflow's output "${name}" has more than ${MAX_OUTPUT_LEVELS} levels inside each other`,
+    );
+  }
+  return value;
 }
 
 /**
@@ -3512,8 +3549,12 @@ function evaluateOutputTemplate(
   template: Record<string, any>,
   schema: Record<string, any> | undefined,
   blackboard: Record<string, any>,
+  texts: RunTexts,
 ): Record<string, any> {
+  const { renderTemplate } = templatesOf(texts, MAX_TEXT_LENGTH);
+
   function coerce(
+    name: string,
     rendered: string,
     propSchema: Record<string, any> | undefined,
   ): any {
@@ -3529,15 +3570,26 @@ function evaluateOutputTemplate(
         return rendered === "true";
       case "object":
       case "array":
-        return JSON.parse(rendered);
+        return readDeclaredOutput(name, propSchema.type, rendered);
       default:
         return rendered;
     }
   }
 
+  // No state is left to fail: a template over a limit says so in its place.
+  function render(text: string): string {
+    try {
+      return renderTemplate(text, blackboard);
+    } catch (err) {
+      if (!(err instanceof TemplateRefused)) throw err;
+      workflow.log.error("Template refused", { error: err.message });
+      return `{{ ERROR: ${err.message} }}`;
+    }
+  }
+
   function walk(node: any, schemaNode: Record<string, any> | undefined): any {
     if (typeof node === "string") {
-      return renderTemplate(node, blackboard);
+      return render(node);
     }
     if (Array.isArray(node)) {
       return node.map((item) => walk(item, undefined));
@@ -3548,8 +3600,10 @@ function evaluateOutputTemplate(
         const propSchema = schemaNode?.properties?.[key] as
           Record<string, any> | undefined;
         if (typeof value === "string") {
-          const rendered = renderTemplate(value, blackboard);
-          result[key] = propSchema ? coerce(rendered, propSchema) : rendered;
+          const rendered = render(value);
+          result[key] = propSchema
+            ? coerce(key, rendered, propSchema)
+            : rendered;
         } else {
           result[key] = walk(value, propSchema);
         }

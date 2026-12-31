@@ -12,6 +12,8 @@
  */
 import Handlebars from "handlebars";
 
+import { MAX_TEMPLATE_LENGTH } from "./templates.js";
+
 interface AstProgram {
   body: AstNode[];
 }
@@ -79,7 +81,8 @@ export function customExpressionErrors(
         transition?.condition === "custom" &&
         typeof expression === "string" &&
         expression.trim() !== "" &&
-        customTransitionTemplate(expression) === null
+        (expression.length > MAX_TEMPLATE_LENGTH ||
+          customTransitionTemplate(expression) === null)
       ) {
         errors.push(
           `state ${name}: custom transition expression ${JSON.stringify(expression)} is not a single Handlebars expression`,

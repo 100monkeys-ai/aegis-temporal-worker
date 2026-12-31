@@ -62,6 +62,17 @@ describe("custom transition expressions", () => {
     expect(errors[0]).toContain("CHECK");
   });
 
+  it("names an expression longer than a template may be", () => {
+    const expression = "a".repeat(256 * 1024 + 1);
+    expect(
+      customExpressionErrors({
+        CHECK: { transitions: [{ condition: "custom", expression }] },
+      }),
+    ).toHaveLength(1);
+    // A run that has one is told so when it is rendered.
+    expect(customTransitionTemplate(expression)).not.toBeNull();
+  });
+
   it("keeps Handlebars' prototype access denied", () => {
     expect(Handlebars.compile("{{constructor.constructor}}")({})).toBe("");
     expect(Handlebars.compile("{{a.__proto__}}")({ a: {} })).toBe("");

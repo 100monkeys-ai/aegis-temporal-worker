@@ -56,12 +56,18 @@ const containers = {
   })),
 };
 const gate = { kind: "Human", prompt: "Again?", timeout: "3600s" };
+/** A step whose template is longer than the 256 KiB a template may have. */
+const longTemplate = {
+  ...container,
+  container_run_command: [`{{! ${"x".repeat(256 * 1024)} }}true`],
+};
 
 /**
  * Each case: its step, and the activity a run makes once there. A state kind,
  * or a part of one that asks for steps of its own, has its case here: a kind
  * with none is not checked. A case that names `cancelled` is cancelled at its
- * first gate, before or after the new image takes the runs over.
+ * first gate, before or after the new image takes the runs over. One that names
+ * `inAll` has made its activity that often once it has ended.
  */
 const CASES = {
   "image-build": {
@@ -128,6 +134,31 @@ const CASES = {
         needs: ["LEFT_AGAIN", "RIGHT_AGAIN"],
         transitions: [],
       },
+    },
+  },
+  // The old image takes the template, and the new one repeats that step from
+  // the history. The same template after the gates ends the run before its step.
+  "long-template": {
+    made: "executeContainerRunActivity",
+    inAll: 1,
+    states: {
+      STEP: {
+        ...longTemplate,
+        transitions: [{ condition: "always", target: "GATE" }],
+      },
+      GATE: {
+        ...gate,
+        transitions: [
+          { condition: "input_equals", value: "again", target: "GATE_AGAIN" },
+        ],
+      },
+      GATE_AGAIN: {
+        ...gate,
+        transitions: [
+          { condition: "input_equals", value: "done", target: "STEP_AGAIN" },
+        ],
+      },
+      STEP_AGAIN: { ...longTemplate, transitions: [] },
     },
   },
   agent: {
@@ -384,7 +415,7 @@ if (mode === "record") {
 } else if (mode === "finish") {
   await withWorkers(async (runs) => {
     await Promise.all(
-      Object.entries(CASES).map(async ([name, { cancelled }]) => {
+      Object.entries(CASES).map(async ([name, { cancelled, made, inAll }]) => {
         if (cancelled === "before") return;
         const handle = runs.getHandle(id(name));
         const end = cancelled === "after" ? "CANCELLED" : "COMPLETED";
@@ -398,11 +429,16 @@ if (mode === "record") {
             await handle.signal("humanInput", "done");
           }
           const status = await ended(handle);
-          const history = historyToJSON(await handle.fetchHistory());
+          const whole = await handle.fetchHistory();
+          const history = historyToJSON(whole);
           problem =
             status === end
               ? await replay(JSON.parse(history), id(name))
               : `it ended ${status}`;
+          const times = count(whole, made);
+          if (inAll !== undefined && times !== inAll) {
+            problem ??= `it made ${made} ${times} times, not ${inAll}`;
+          }
         } catch (error) {
           problem = `it stands still (${error.message})`;
         }
