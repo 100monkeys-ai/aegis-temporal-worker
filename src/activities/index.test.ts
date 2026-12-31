@@ -1390,6 +1390,34 @@ describe("a ParallelAgents panel runs each agent to its own limit, heartbeating"
     expect(validateWithJudgesMock.mock.calls[0][1]).toBe("tenant-a");
   });
 
+  it("tells the panel's judges what each of its agents was asked", async () => {
+    executeAgentMock
+      .mockResolvedValueOnce(completed(1.0))
+      .mockResolvedValueOnce(completed(0.99));
+    validateWithJudgesMock.mockResolvedValueOnce({
+      score: 0.9,
+      confidence: 0.9,
+      binary_valid: true,
+      reasoning: "",
+      individual_results: [],
+    });
+
+    await executeParallelAgentsActivity({
+      agents: [
+        { agent: AGENT_A, input: "Review the diff.", timeoutSeconds: 900 },
+        { agent: AGENT_B, input: "Audit the diff.", timeoutSeconds: 900 },
+      ],
+      judges: [{ agent_id: "my-judge" }],
+      consensus: { strategy: "weighted_average", threshold: 0.8 },
+      workflowExecutionId: "wf-exec-689",
+    });
+
+    expect(validateWithJudgesMock).toHaveBeenCalledOnce();
+    expect(validateWithJudgesMock.mock.calls[0][0].task).toBe(
+      `[${AGENT_A}]:\nReview the diff.\n\n---\n\n[${AGENT_B}]:\nAudit the diff.`,
+    );
+  });
+
   it("asks the orchestrator to run each agent with its own timeout_seconds", async () => {
     executeAgentMock
       .mockResolvedValueOnce(completed(1.0))

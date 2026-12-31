@@ -1145,6 +1145,12 @@ function consensusOfAgentVerdicts(
   };
 }
 
+/** One text of a panel's agents, each part after its agent's name in square
+ *  brackets: how its judges are given the outputs and the inputs. */
+function byAgent(parts: Array<{ agent: string; text: string }>): string {
+  return parts.map((p) => `[${p.agent}]:\n${p.text}`).join("\n\n---\n\n");
+}
+
 /**
  * Execute multiple agents in parallel. Each agent runs to its own run limit
  * (`timeoutSeconds`, read by the workflow), and the activity heartbeats while
@@ -1230,13 +1236,17 @@ export async function executeParallelAgentsActivity(params: {
       };
     }
 
-    const outputsForValidation = results
-      .map((r) => `[${r.agent}]:\n${r.output}`)
-      .join("\n\n---\n\n");
+    const outputsForValidation = byAgent(
+      results.map((r) => ({ agent: r.agent, text: r.output })),
+    );
 
     const validationResult = await aegisRuntimeClient.validateWithJudges(
       {
         output: outputsForValidation,
+        // What each agent was asked: the judges' task and criteria.
+        task: byAgent(
+          params.agents.map((a) => ({ agent: a.agent, text: a.input })),
+        ),
         judges: params.judges,
         consensus: {
           strategy: params.consensus.strategy,
