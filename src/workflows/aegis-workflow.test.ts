@@ -43,9 +43,14 @@ const { activityMocks, terminalActivityMocks, executeAgentRpcMock } =
     };
   });
 
-/** The workflow's durable timer; it resolves at once in these tests. */
+/**
+ * The workflow's durable timer; it resolves at once in these tests, in a later
+ * workflow task, as a timer that ends begins one.
+ */
 const { sleepMock } = vi.hoisted(() => ({
-  sleepMock: vi.fn(async (_ms: number | string) => {}),
+  sleepMock: vi.fn(async (_ms: number | string) => {
+    historyModel.historyLength += 5;
+  }),
 }));
 
 /** The agent's run limit as the workflow reads it; 1,800 s unless a test says otherwise. */
@@ -2888,7 +2893,8 @@ describe("the texts a run renders", () => {
           container_run_name: "build",
           container_run_image: "alpine",
           container_run_command: ["true"],
-          container_run_env: { PART: "{{input.part}}" },
+          // Without its own, the step gets the whole input a second time.
+          container_run_env: { PART: "{{input.part}}", INTENT_INPUTS: "{}" },
           transitions: [],
         },
       }),
@@ -8043,6 +8049,230 @@ describe("aegis_workflow needs: fan-out and fan-in", () => {
     });
   });
 
+  // Temporal takes no message over 4 MiB, and what steps side by side are
+  // asked for with goes out in one.
+  describe("large requests of steps that run side by side", () => {
+    const MIB = 1024 * 1024;
+    const part = "x".repeat(1.4 * MIB);
+    const NAMES = ["A", "B", "C", "D"];
+    const large = (name: string, env: Record<string, string>) => ({
+      ...step(name, ["START"]),
+      container_run_env: env,
+    });
+
+    /** Runs the steps, and answers what each workflow task asked for. */
+    async function run(env: Record<string, string>) {
+      const start = {
+        ...step("START"),
+        container_run_env: { INTENT_INPUTS: "{}" },
+      };
+      activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+        baseDefinition(
+          {
+            START: start,
+            ...Object.fromEntries(
+              NAMES.map((name) => [name, large(name, env)]),
+            ),
+          },
+          "START",
+        ),
+      );
+      const asked = new Map<number, number>();
+      const names: string[] = [];
+      activityMocks.executeContainerRunActivity.mockImplementation(
+        async (params: { name: string }) => {
+          const task = historyModel.historyLength;
+          const weighs = Buffer.byteLength(JSON.stringify(params));
+          asked.set(task, (asked.get(task) ?? 0) + weighs);
+          names.push(params.name);
+          await yieldTurns();
+          return {
+            exit_code: 0,
+            stdout: "",
+            stderr: "",
+            duration_ms: 1,
+            attempts: 1,
+          };
+        },
+      );
+      const marks: string[] = [];
+      patchModel.asked = (mark) => marks.push(mark);
+      try {
+        const result = await aegis_workflow({
+          workflow_id: "wf-1",
+          input: { part },
+        });
+        return {
+          result,
+          names,
+          most: Math.max(...asked.values()),
+          waits: marks.filter((mark) => mark.startsWith("request-waits:")),
+        };
+      } finally {
+        patchModel.asked = undefined;
+      }
+    }
+
+    afterEach(() => patchModel.passedBefore.clear());
+
+    it("go out in several messages, and the run ends completed", async () => {
+      const { result, names, most, waits } = await run({
+        PART: "{{input.part}}",
+        INTENT_INPUTS: "{}",
+      });
+
+      expect(result.status).toBe("completed");
+      expect(names.sort()).toEqual([...NAMES, "START"]);
+      expect(most).toBeLessThanOrEqual(3 * MIB);
+      expect(waits).toHaveLength(2);
+    });
+
+    it("count the run's input that a step gets by itself", async () => {
+      const { result, most } = await run({});
+
+      expect(result.status).toBe("completed");
+      expect(most).toBeLessThanOrEqual(3 * MIB);
+    });
+
+    it("are repeated for a run that sent them at once", async () => {
+      for (let i = 1; i < 20; i++) {
+        patchModel.passedBefore.add(`request-waits:${i}`);
+      }
+      const { result, most } = await run({
+        PART: "{{input.part}}",
+        INTENT_INPUTS: "{}",
+      });
+
+      expect(result.status).toBe("completed");
+      expect(most).toBeGreaterThan(5 * MIB);
+    });
+
+    it("wait in a run whose first requests an older worker sent", async () => {
+      patchModel.passedBefore.add("request-waits:4");
+      sleepMock.mockClear();
+      const { result, names, most, waits } = await run({
+        PART: "{{input.part}}",
+        INTENT_INPUTS: "{}",
+      });
+
+      expect(result.status).toBe("completed");
+      expect(names).toHaveLength(NAMES.length + 1);
+      expect(waits).toEqual(["request-waits:4", "request-waits:5"]);
+      expect(sleepMock).toHaveBeenCalledTimes(1);
+      // The third went out beside the first two, as it had; the last did not.
+      expect(most).toBeGreaterThan(4 * MIB);
+      expect(most).toBeLessThan(5 * MIB);
+    });
+
+    it("are not sent when their wait ends with an error", async () => {
+      sleepMock.mockRejectedValueOnce(new Error("the wait ended"));
+      const { result, names, most } = await run({
+        PART: "{{input.part}}",
+        INTENT_INPUTS: "{}",
+      });
+
+      expect(result.status).toBe("failed");
+      expect(result.error).toContain("the wait ended");
+      expect(names).toHaveLength(NAMES.length);
+      expect(most).toBeLessThanOrEqual(3 * MIB);
+    });
+
+    it("count the name whose run limit is read", async () => {
+      const agent = (needs?: string[]) => ({
+        kind: "Agent" as const,
+        agent: needs ? "{{input.part}}" : "writer",
+        input: "go",
+        ...(needs ? { needs } : {}),
+        transitions: [],
+      });
+      activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+        baseDefinition(
+          {
+            START: agent(),
+            ...Object.fromEntries(
+              NAMES.map((name) => [name, agent(["START"])]),
+            ),
+          },
+          "START",
+        ),
+      );
+      const ran = { status: "completed", output: "done", iterations: 1 };
+      activityMocks.executeAgentActivity.mockResolvedValue(ran);
+      const asked = new Map<number, number>();
+      agentRunLimitSecondsMock.mockImplementation(async () => {
+        const task = historyModel.historyLength;
+        asked.set(task, (asked.get(task) ?? 0) + 1);
+        return 1800;
+      });
+
+      const result = await aegis_workflow({
+        workflow_id: "wf-1",
+        input: { part },
+      });
+      agentRunLimitSecondsMock.mockImplementation(async () => 1800);
+
+      expect(result.status).toBe("completed");
+      const times = [...asked.values()];
+      expect(times.reduce((sum, n) => sum + n, 0)).toBe(NAMES.length + 1);
+      // START's and two of the large ones at most.
+      expect(Math.max(...times)).toBeLessThanOrEqual(3);
+    });
+
+    it("keep an agent's judged iterations in one payload", async () => {
+      activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+        baseDefinition(
+          {
+            WRITE: {
+              kind: "Agent",
+              agent: "writer",
+              input: "go",
+              judges: [{ agent_id: "judge", weight: 1 }],
+              transitions: [],
+            },
+          },
+          "WRITE",
+        ),
+      );
+      activityMocks.executeAgentActivity.mockResolvedValue({
+        status: "completed",
+        output: "x".repeat(1.2 * MIB),
+        iterations: 1,
+      });
+      const verdict = { confidence: 1, reasoning: "" };
+      activityMocks.validateOutputActivity
+        .mockResolvedValueOnce({ ...verdict, score: 0.2, binary_valid: false })
+        .mockResolvedValueOnce({ ...verdict, score: 0.9, binary_valid: true });
+
+      const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+      expect(result.status).toBe("completed");
+      const stored = activityMocks.storeTrajectoryPatternActivity.mock.calls;
+      expect(stored).toHaveLength(1);
+      expect(Buffer.byteLength(JSON.stringify(stored[0][0]))).toBeLessThan(
+        2 * MIB,
+      );
+      const steps = stored[0][0].steps as Array<{ arguments_json: string }>;
+      const told = steps.map((s) => JSON.parse(s.arguments_json));
+      expect(told.map((s) => s.score)).toEqual([0.2, 0.9]);
+      expect(told[0].output).toContain("bytes left out here");
+    });
+
+    it("leave no mark where they fit in one message", async () => {
+      const { result, waits } = await run({ INTENT_INPUTS: "{}" });
+
+      expect(result.status).toBe("completed");
+      expect(waits).toEqual([]);
+    });
+
+    it("end the run failed when one is too large for any message", async () => {
+      const { result, names } = await run({ PART: "{{input.part}}" });
+
+      expect(result.status).toBe("failed");
+      expect(result.error).toContain(`larger than ${2 * MIB} bytes`);
+      expect(names).toEqual(["START"]);
+    });
+  });
+
   it("reports a needs state the run never reached as skipped", async () => {
     activityMocks.fetchWorkflowDefinition.mockResolvedValue(
       baseDefinition(
@@ -9351,6 +9581,26 @@ describe("aegis_workflow concurrency groups (AEGIS ADR-050, Update of 2026-12-19
     expect(events().map((e) => e.event_type)).not.toContain(
       "WorkflowStateEntered",
     );
+  });
+
+  it("a group whose name renders too long is refused, and nothing is asked", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue({
+      ...baseDefinition({ BUILD: step("build") }),
+      concurrency: { group: "deploy-{{input.name}}" },
+    });
+
+    const result = await aegis_workflow({
+      workflow_id: "wf-1",
+      tenant_id: "tenant-a",
+      input: { name: "x".repeat(300) },
+    });
+
+    expect(result.status).toBe("failed");
+    // 255 bytes for the id, less `aegis-concurrency:tenant-a:`.
+    expect(result.error).toContain("at most 228 bytes long; it has 307");
+    expect(groupMocks.startChild).not.toHaveBeenCalled();
+    expect(groupMocks.externalSignal).not.toHaveBeenCalled();
+    expect(activityMocks.executeContainerRunActivity).not.toHaveBeenCalled();
   });
 
   it("a state's group is held only while that state runs", async () => {

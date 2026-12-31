@@ -14,6 +14,7 @@
  */
 
 import * as workflow from "@temporalio/workflow";
+import { utf8Bytes } from "../step-outputs.js";
 
 /** A run's (or a run's state's) request for a group. */
 export interface GroupRequest {
@@ -152,6 +153,23 @@ export function groupWorkflowId(tenantId: string, group: string): string {
   return `aegis-concurrency:${tenantId}:${group}`;
 }
 
+/**
+ * The longest workflow id, in bytes: Temporal is set to it
+ * (`limit.maxIDLength`) and takes no longer one.
+ */
+const MOST_AN_ID = 255;
+
+/** Refuses a group whose rendered name makes no workflow id. */
+function checkGroupName(tenantId: string, group: string): void {
+  const most = MOST_AN_ID - utf8Bytes(groupWorkflowId(tenantId, ""));
+  const has = utf8Bytes(group);
+  if (has > most) {
+    throw new Error(
+      `the concurrency group's name, as this run renders it, may be at most ${most} bytes long; it has ${has}`,
+    );
+  }
+}
+
 export interface ConcurrencyGroupInput {
   tenant_id: string;
   group: string;
@@ -261,6 +279,7 @@ export class RunGroups {
     onWaiting: (holderExecutionId: string) => Promise<void>,
     stateName?: string,
   ): Promise<boolean> {
+    checkGroupName(tenantId, group);
     const key = noticeKey(group, stateName);
     this.notices.delete(key);
     const request: GroupRequest = {

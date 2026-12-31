@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   fitted,
   jsonBytes,
+  keptSteps,
   lastPart,
   MOST_SENT,
   once,
@@ -141,6 +142,41 @@ describe("once", () => {
   });
 });
 
+describe("keptSteps", () => {
+  const step = (output: unknown) => ({
+    tool_name: "writer",
+    arguments: { output, score: 1 },
+  });
+
+  it("keeps short steps as they are", () => {
+    expect(keptSteps([step('say "hi"')])).toEqual([
+      {
+        tool_name: "writer",
+        arguments_json: JSON.stringify({ output: 'say "hi"', score: 1 }),
+      },
+    ]);
+  });
+
+  it("shortens long outputs, whatever they hold, and stays JSON", () => {
+    const steps = [step('"'.repeat(MIB)), step("x".repeat(1.2 * MIB))];
+    const kept = keptSteps(steps);
+    expect(kept).toHaveLength(2);
+    expect(jsonBytes(kept)).toBeLessThan(1.6 * MIB);
+    for (const { arguments_json } of kept) {
+      expect(JSON.parse(arguments_json).output).toMatch(LINE);
+    }
+  });
+
+  it("leaves out the oldest steps where nothing can be shortened", () => {
+    const numbers = Array.from({ length: 150_000 }, () => 1);
+    const steps = [step(numbers), step(numbers), step(numbers), step("last")];
+    const kept = keptSteps(steps);
+    expect(kept).toHaveLength(2);
+    expect(JSON.parse(kept[1].arguments_json).output).toBe("last");
+    expect(keptSteps([step(Array(MIB).fill(1))])).toEqual([]);
+  });
+});
+
 describe("lastPart", () => {
   it("is never half a character", () => {
     expect(lastPart("ab😀cd", 3)).toBe("cd");
@@ -166,6 +202,70 @@ describe("SendingRoom", () => {
     const room = new SendingRoom(() => ({ historyLength: 9, historySize: 0 }));
     const sent = room.fit(ran("x".repeat(2 * MIB)), MIB);
     expect(jsonBytes(sent) + MIB).toBeLessThanOrEqual(MOST_SENT);
+  });
+
+  /** A run's history that only a wait moves on, and what asked to wait. */
+  const waiting = (mayWait = true) => {
+    const history = { historyLength: 9, historySize: 0 };
+    const waited: number[] = [];
+    const next = {
+      mayWait: (request: number) => {
+        waited.push(request);
+        return mayWait;
+      },
+      begun: async () => {
+        history.historyLength++;
+      },
+    };
+    return { room: new SendingRoom(() => history), history, next, waited };
+  };
+
+  it("lets a request wait for a workflow task with room for it", async () => {
+    const { room, history, next, waited } = waiting();
+    const request = { text: "x".repeat(1.4 * MIB) };
+    expect(room.ask(request, next)).toBeUndefined();
+    expect(room.ask(request, next)).toBeUndefined();
+    expect(waited).toEqual([]);
+
+    await room.ask(request, next);
+    expect(waited).toEqual([3]);
+    expect(history.historyLength).toBe(10);
+    // It is counted in the task it waited for.
+    expect(room.ask(request, next)).toBeUndefined();
+    expect(room.ask(request, next)).toBeInstanceOf(Promise);
+  });
+
+  it("repeats a request that an older worker sent at once", () => {
+    const { room, next, waited } = waiting(false);
+    const request = { text: "x".repeat(1.4 * MIB) };
+    for (let i = 0; i < 4; i++) {
+      expect(room.ask(request, next)).toBeUndefined();
+    }
+    expect(waited).toEqual([3, 4]);
+  });
+
+  it("counts nothing for a request whose wait ends with an error", async () => {
+    const { room, next } = waiting();
+    const request = { text: "x".repeat(1.4 * MIB) };
+    room.ask(request, next);
+    room.ask(request, next);
+    const ended = {
+      ...next,
+      begun: async () => {
+        throw new Error("cancelled");
+      },
+    };
+    await expect(room.ask(request, ended)).rejects.toThrow("cancelled");
+    // What was free in this task still is.
+    const small = { text: "x".repeat(0.15 * MIB) };
+    expect(room.ask(small, next)).toBeUndefined();
+  });
+
+  it("refuses a request that no message takes", () => {
+    const { room, next } = waiting();
+    expect(() => room.ask({ text: "x".repeat(2 * MIB) }, next)).toThrow(
+      `larger than ${2 * MIB} bytes`,
+    );
   });
 
   it("keeps the longest run of loud steps under a history's 50 MiB", () => {

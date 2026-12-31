@@ -52,11 +52,13 @@ import {
 import {
   fitted,
   jsonBytes,
+  keptSteps,
   lastPart,
   MOST_SENT,
   once,
   SendingRoom,
 } from "../step-outputs.js";
+import type { JudgedStep, NextTask } from "../step-outputs.js";
 import { ranOutOfTime, stepFilesSeconds } from "../step-time.js";
 
 /** A step's cache, its keys rendered against the blackboard (AEGIS ADR-050,
@@ -260,6 +262,7 @@ async function withStateServices<T>(
   blackboard: Blackboard,
   executionId: string,
   bound: StateBound,
+  room: SendingRoom,
   texts: RunTexts,
   step: () => Promise<T>,
   taskQueue?: string,
@@ -287,13 +290,11 @@ async function withStateServices<T>(
   }));
   try {
     try {
-      await containerRunActivities(
+      const { startStateServicesActivity } = containerRunActivities(
         bound.seconds,
         taskQueue,
-      ).startStateServicesActivity({
-        ...ids,
-        services,
-      });
+      );
+      await ask(room, startStateServicesActivity, { ...ids, services });
     } catch (error) {
       throw new Error(innermostMessage(error), { cause: error });
     }
@@ -332,6 +333,22 @@ async function chosenNodeQueue(): Promise<string | undefined> {
     retry: { maximumAttempts: 5 },
   }).chooseStateNodeActivity();
   return answer?.task_queue;
+}
+
+/** A later workflow task, which the end of a short timer begins. */
+const nextTask: NextTask = {
+  mayWait: (request) => workflow.patched(`request-waits:${request}`),
+  begun: () => sleep(1),
+};
+
+/** Asks for a step once the run has room to send its request. */
+function ask<P, R>(
+  room: SendingRoom,
+  step: (request: P) => Promise<R>,
+  request: NoInfer<P>,
+): Promise<R> {
+  const wait = room.ask(request, nextTask);
+  return wait ? wait.then(() => step(request)) : step(request);
 }
 
 /** The message of an error's innermost cause: an activity's own reason. */
@@ -919,12 +936,13 @@ async function runRepositoryStep(
   executionId: string,
   blackboard: Blackboard,
   stateName: string,
+  room: SendingRoom,
 ): Promise<any> {
   const runAction =
     action === "archive_deploy_wait"
       ? deployWaitActivity(deployWaitTimeoutSeconds(message))
       : runRepositoryActionActivity;
-  const answer = await runAction({
+  const answer = await ask(room, runAction, {
     workflow_execution_id: executionId,
     action,
     // The request's one argument field: commit's commit message, tree_write's
@@ -978,6 +996,7 @@ async function runImageGenerateStep(
   args: Record<string, string>,
   executionId: string,
   blackboard: Blackboard,
+  room: SendingRoom,
 ): Promise<any> {
   const prompt = args.prompt;
   if (prompt === undefined || prompt.trim() === "") {
@@ -998,7 +1017,7 @@ async function runImageGenerateStep(
   const tenantId = (blackboard.tenant_id as string | undefined) || undefined;
   if (tenantId) params.tenant_id = tenantId;
 
-  const answer = await runImageGenerateActivity(params);
+  const answer = await ask(room, runImageGenerateActivity, params);
   const output = { files: answer.files };
   if (answer.sentence) {
     return {
@@ -1079,10 +1098,10 @@ async function runImageBuildStep(
       (visitTakes("build-host", stateName, visit)
         ? await runBuildHostQueue(buildHost, tenantId ?? "", bound.seconds)
         : undefined);
-    answer = await imageBuildActivity(
-      bound.seconds,
-      queue,
-    )({ ...params, most_answered: room.answer() });
+    answer = await ask(room, imageBuildActivity(bound.seconds, queue), {
+      ...params,
+      most_answered: room.answer(),
+    });
   } catch (error) {
     const sentence = `image build: ${failureWithCauses(error)}`;
     return {
@@ -1172,6 +1191,7 @@ async function runHostActionStep(
   executionId: string,
   blackboard: Blackboard,
   stateName: string,
+  room: SendingRoom,
 ): Promise<any> {
   const tenantId = (blackboard.tenant_id as string | undefined) || undefined;
   const scope = {
@@ -1189,7 +1209,7 @@ async function runHostActionStep(
   });
   let answer: RunHostActionResponse;
   try {
-    answer = await hostActionActivity(action)(step);
+    answer = await ask(room, hostActionActivity(action), step);
     for (
       let attempt = 1;
       resultField(hostActionResult(answer.result_json), "placement_refused");
@@ -1202,7 +1222,7 @@ async function runHostActionStep(
         );
       }
       await sleep(HOST_ACTION_PLACEMENT_BACKOFF_MS * attempt);
-      answer = await hostActionActivity(action)(step);
+      answer = await ask(room, hostActionActivity(action), step);
     }
     const pending = resultField(
       hostActionResult(answer.result_json),
@@ -2010,6 +2030,7 @@ async function runAegisWorkflow(
                   blackboard,
                   executionId,
                   bound,
+                  room,
                   texts,
                   () =>
                     executeState(
@@ -2329,7 +2350,7 @@ async function executeState(
         );
       }
       // The activity's limit follows the agent's own run limit.
-      const runLimitSeconds = await agentRunLimitSecondsActivity({
+      const runLimitSeconds = await ask(room, agentRunLimitSecondsActivity, {
         agentId: resolvedAgent,
         tenantId: blackboard.tenant_id as string | undefined,
       });
@@ -2348,11 +2369,9 @@ async function executeState(
       const judges: JudgeConfig[] = state.judges || [];
 
       // Trajectory accumulator for Cortex (ADR-049 Pillar 2).
-      // tool_name = the agent id acting as the "tool"; arguments_json = serialized output.
-      const trajectorySteps: Array<{
-        tool_name: string;
-        arguments_json: string;
-      }> = [];
+      // tool_name = the agent id acting as the "tool"; arguments = its output
+      // and score.
+      const trajectorySteps: JudgedStep[] = [];
       let lastOutput = null;
 
       // ADR-049 Pillar 1 — Pre-execution semantic validation
@@ -2362,7 +2381,7 @@ async function executeState(
       // route to a fallback state rather than burning a full iteration budget on a
       // plan the validator already knows will fail.
       if (state.pre_execution_validator) {
-        const preValResult = await validateOutputActivity({
+        const preValResult = await ask(room, validateOutputActivity, {
           output: currentInput,
           task: `Pre-execution plan validation for workflow state: ${stateName}`,
           judges: [{ agent_id: state.pre_execution_validator, weight: 1.0 }],
@@ -2418,6 +2437,8 @@ async function executeState(
               ? (blackboard.attachments as import("../types.js").AttachmentRef[])
               : undefined,
           };
+          const wait = room.ask(run, nextTask);
+          if (wait) await wait;
           const result = await agentRunActivity(
             runLimitSeconds,
             isTerminalValidationAgent,
@@ -2440,7 +2461,7 @@ async function executeState(
             break;
           }
 
-          const validationResult = await validateOutputActivity({
+          const validationResult = await ask(room, validateOutputActivity, {
             output:
               typeof result.output === "string"
                 ? result.output
@@ -2458,17 +2479,14 @@ async function executeState(
           const iterScore: number = validationResult.score ?? 0;
           trajectorySteps.push({
             tool_name: resolvedAgent,
-            arguments_json: JSON.stringify({
-              output: result.output,
-              score: iterScore,
-            }),
+            arguments: { output: result.output, score: iterScore },
           });
 
           if (validationResult.binary_valid === true) {
             // Successful iteration — commit trajectory to Cortex.
-            await storeTrajectoryPatternActivity({
+            await ask(room, storeTrajectoryPatternActivity, {
               taskSignature: `${stateName}:${executionId}`,
-              steps: trajectorySteps,
+              steps: keptSteps(trajectorySteps),
               successScore: iterScore,
             });
             break;
@@ -2517,7 +2535,7 @@ async function executeState(
             ? (lastOutput.execution_id as string)
             : "";
         try {
-          const handlerResult = await executeOutputHandlerActivity({
+          const handlerResult = await ask(room, executeOutputHandlerActivity, {
             executionId: agentExecutionId,
             workflowExecutionId: executionId,
             tenantId: (blackboard.tenant_id as string) ?? "",
@@ -2572,7 +2590,7 @@ async function executeState(
         return writeBlackboard(args, blackboard, stateNames, texts);
       }
       if (state.action === IMAGE_ACTION) {
-        return await runImageGenerateStep(args, executionId, blackboard);
+        return await runImageGenerateStep(args, executionId, blackboard, room);
       }
       if (HOST_ACTIONS.has(state.action)) {
         // The step's own limit: the action's, and the wait for its person
@@ -2589,6 +2607,7 @@ async function executeState(
           executionId,
           blackboard,
           stateName,
+          room,
         );
       }
       // The message the request carries: a cut's name rides it for tree_cut
@@ -2619,6 +2638,7 @@ async function executeState(
         executionId,
         blackboard,
         stateName,
+        room,
       );
     }
 
@@ -2728,7 +2748,7 @@ async function executeState(
           agent,
           input: renderTemplate(a.input, blackboard),
           weight: a.weight,
-          timeoutSeconds: await agentRunLimitSecondsActivity({
+          timeoutSeconds: await ask(room, agentRunLimitSecondsActivity, {
             agentId: agent,
             tenantId: blackboard.tenant_id as string | undefined,
           }),
@@ -2739,23 +2759,27 @@ async function executeState(
       );
       // The step's own limit: the panel's activity's.
       bound.ownLimit(panelLimitSeconds + AGENT_RUN_LIMIT_MARGIN_SECONDS);
-      let parallelResult = await parallelAgentsActivity(panelLimitSeconds)({
-        agents: agentConfigs,
-        judges: state.judges_for_parallel,
-        consensus: {
-          strategy: state.consensus.strategy,
-          threshold: state.consensus.threshold ?? 0.7,
+      let parallelResult = await ask(
+        room,
+        parallelAgentsActivity(panelLimitSeconds),
+        {
+          agents: agentConfigs,
+          judges: state.judges_for_parallel,
+          consensus: {
+            strategy: state.consensus.strategy,
+            threshold: state.consensus.threshold ?? 0.7,
+          },
+          securityContextName,
+          tenantId: blackboard.tenant_id as string | undefined,
+          workflowExecutionId: executionId,
         },
-        securityContextName,
-        tenantId: blackboard.tenant_id as string | undefined,
-        workflowExecutionId: executionId,
-      });
+      );
 
       if (state.output_handler) {
         // ParallelAgents has no single agent execution — pass empty string
         // so the orchestrator spawns a standalone output handler execution.
         try {
-          const handlerResult = await executeOutputHandlerActivity({
+          const handlerResult = await ask(room, executeOutputHandlerActivity, {
             executionId: "",
             workflowExecutionId: executionId,
             tenantId: (blackboard.tenant_id as string) ?? "",
@@ -2850,10 +2874,11 @@ async function executeState(
         );
       }
 
-      const crResult = await containerRunActivities(
+      const { executeContainerRunActivity } = containerRunActivities(
         bound.end,
         taskQueue,
-      ).executeContainerRunActivity({
+      );
+      const crResult = await ask(room, executeContainerRunActivity, {
         execution_id: executionId,
         state_name: stateName,
         name: renderedName,
@@ -2934,7 +2959,7 @@ async function executeState(
         // ContainerRun has no agent execution — pass empty string so the
         // orchestrator spawns a standalone output handler execution.
         try {
-          const handlerResult = await executeOutputHandlerActivity({
+          const handlerResult = await ask(room, executeOutputHandlerActivity, {
             executionId: "",
             workflowExecutionId: executionId,
             tenantId: (blackboard.tenant_id as string) ?? "",
@@ -3027,10 +3052,11 @@ async function executeState(
         });
       }
 
-      const pcrResult = await containerRunActivities(
+      const { executeParallelContainerRunActivity } = containerRunActivities(
         bound.end,
         taskQueue,
-      ).executeParallelContainerRunActivity({
+      );
+      const pcrResult = await ask(room, executeParallelContainerRunActivity, {
         execution_id: executionId,
         state_name: stateName,
         steps: renderedSteps,
@@ -3141,19 +3167,20 @@ async function executeState(
         // Use Temporal executeChild — blocks until child completes
         let childResult;
         try {
+          const child = {
+            workflow_id: childWorkflowId,
+            execution_id: childExecutionId,
+            input: childInput,
+            blackboard: {},
+            parent_execution_id: executionId,
+            security_context_name: securityContextName,
+            tenant_id: blackboard.tenant_id as string | undefined,
+            most_answered: room.answer(),
+          };
+          const wait = room.ask(child, nextTask);
+          if (wait) await wait;
           childResult = await workflow.executeChild("aegis_workflow", {
-            args: [
-              {
-                workflow_id: childWorkflowId,
-                execution_id: childExecutionId,
-                input: childInput,
-                blackboard: {},
-                parent_execution_id: executionId,
-                security_context_name: securityContextName,
-                tenant_id: blackboard.tenant_id as string | undefined,
-                most_answered: room.answer(),
-              },
-            ],
+            args: [child],
             workflowId: `${childWorkflowId}-${childExecutionId}`,
           });
         } catch (error) {
@@ -3178,18 +3205,19 @@ async function executeState(
         return childResult ?? {};
       } else {
         // Fire-and-forget — start child but don't wait
+        const child = {
+          workflow_id: childWorkflowId,
+          execution_id: childExecutionId,
+          input: childInput,
+          blackboard: {},
+          parent_execution_id: executionId,
+          security_context_name: securityContextName,
+          tenant_id: blackboard.tenant_id as string | undefined,
+        };
+        const wait = room.ask(child, nextTask);
+        if (wait) await wait;
         await workflow.startChild("aegis_workflow", {
-          args: [
-            {
-              workflow_id: childWorkflowId,
-              execution_id: childExecutionId,
-              input: childInput,
-              blackboard: {},
-              parent_execution_id: executionId,
-              security_context_name: securityContextName,
-              tenant_id: blackboard.tenant_id as string | undefined,
-            },
-          ],
+          args: [child],
           workflowId: `${childWorkflowId}-${childExecutionId}`,
         });
 

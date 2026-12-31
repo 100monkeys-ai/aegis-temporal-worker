@@ -24,6 +24,9 @@ export const MOST_SENT = 1.5 * MIB;
 /** The most one workflow task may send, under the 4 MiB of a message. */
 const MOST_A_TASK = 3 * MIB;
 
+/** The most one payload may weigh at all: Temporal refuses a larger one. */
+const MOST_A_PAYLOAD = 2 * MIB;
+
 /** What a run's history is kept under; Temporal ends a run at 50 MiB. */
 const MOST_A_RUN = 40 * MIB;
 
@@ -66,7 +69,7 @@ function weight(text: string, i: number): number {
 const utf8 = new TextEncoder();
 
 /** The bytes of `text` in UTF-8. */
-function utf8Bytes(text: string): number {
+export function utf8Bytes(text: string): number {
   return utf8.encode(text).length;
 }
 
@@ -285,6 +288,33 @@ export function fitted<T>(value: T, most: number = MOST_SENT): T {
   return sent as T;
 }
 
+/** One judged iteration of an agent. */
+export interface JudgedStep {
+  tool_name: string;
+  arguments: { output: unknown; score: number };
+}
+
+/**
+ * `steps` as they are kept to learn from, together at most {@link MOST_SENT}
+ * and a little: the long outputs shortened, and where that is not enough the
+ * oldest steps left out. Shortened first and written as JSON then, so each
+ * stays whole. JSON inside JSON weighs at most twice as much, so they are held
+ * to half.
+ */
+export function keptSteps(
+  steps: JudgedStep[],
+): Array<{ tool_name: string; arguments_json: string }> {
+  const most = MOST_SENT / 2;
+  let kept = fitted(steps, most);
+  while (kept.length > 0 && jsonBytes(kept) > most) {
+    kept = kept.slice(Math.ceil(kept.length / 2));
+  }
+  return kept.map((step) => ({
+    tool_name: step.tool_name,
+    arguments_json: JSON.stringify(step.arguments),
+  }));
+}
+
 /** The last `most` UTF-16 units of `text`, never half a character. */
 export function lastPart(text: string, most: number): string {
   const from = Math.max(text.length - most, 0);
@@ -297,6 +327,17 @@ export interface HistoryNow {
   historySize: number;
 }
 
+/** How a request waits for a later workflow task of its run. */
+export interface NextTask {
+  /**
+   * Whether the run's request number `request` may wait: a run repeats the
+   * requests that an older worker sent as they were.
+   */
+  mayWait(request: number): boolean;
+  /** Ends once a later workflow task has begun. */
+  begun(): Promise<void>;
+}
+
 /**
  * What one run may still send. A payload gets at most half of what is left
  * for its workflow task and an eighth of what is left for its run, so many
@@ -307,6 +348,8 @@ export class SendingRoom {
   /** The workflow task `sent` counts for, by the history it began at. */
   private task = -1;
   private sent = 0;
+  /** How many requests the run has made. */
+  private requests = 0;
 
   constructor(now: () => HistoryNow) {
     this.now = now;
@@ -318,12 +361,50 @@ export class SendingRoom {
     return Math.floor(Math.min(MOST_SENT, Math.max(left / 8, LEAST_SENT)));
   }
 
-  /** `value` as the run may send it next, together with `beside` bytes. */
+  /**
+   * Counts what a step is asked for with. Where this workflow task has no
+   * room left for it, it answers what to await before the request is sent, so
+   * steps side by side are asked for in one task after the other. With room
+   * there is nothing to await and no mark is left, so a run whose requests fit
+   * keeps the history it always had.
+   */
+  ask(request: unknown, next: NextTask): Promise<void> | undefined {
+    const weighs = jsonBytes(request);
+    if (weighs > MOST_A_PAYLOAD) {
+      throw new Error(
+        `the step's request, with the run's input where the step gets it, is larger than ${MOST_A_PAYLOAD} bytes: it has ${weighs}`,
+      );
+    }
+    this.requests++;
+    if (this.takes(weighs)) return undefined;
+    if (next.mayWait(this.requests)) return this.later(weighs, next);
+    this.sent += weighs;
+    return undefined;
+  }
+
+  private async later(weighs: number, next: NextTask): Promise<void> {
+    do {
+      await next.begun();
+    } while (!this.takes(weighs));
+  }
+
+  /** Counts `weighs` bytes if this workflow task has room for them. */
+  private takes(weighs: number): boolean {
+    const sent = this.sentNow();
+    if (sent > 0 && sent + weighs > MOST_A_TASK) return false;
+    this.sent += weighs;
+    return true;
+  }
+
+  /**
+   * `value` as the run may send it next, in one payload with `beside` bytes
+   * that {@link ask} has counted.
+   */
   fit<T>(value: T, beside = 0): T {
     const task = Math.max((MOST_A_TASK - this.sentNow()) / 2, LEAST_SENT);
-    const most = Math.min(this.answer(), task);
-    const sent = fitted(value, Math.max(most - beside, LEAST_SENT));
-    this.sent += jsonBytes(sent) + beside;
+    const most = Math.min(this.answer() - beside, task);
+    const sent = fitted(value, Math.max(most, LEAST_SENT));
+    this.sent += jsonBytes(sent);
     return sent;
   }
 
