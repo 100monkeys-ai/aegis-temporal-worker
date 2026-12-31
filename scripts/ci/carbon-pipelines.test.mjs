@@ -159,6 +159,13 @@ test("CodeQL stays on GitHub, in a workflow that needs no other", () => {
   assert.match(read(file), /^          languages: "javascript-typescript,actions"$/m);
 });
 
+// The hours a step waits for room count against the run, and a run that names
+// no limit has six (AEGIS ADR-015, Update of 2026-12-23).
+test(`${CI}: the run may wait for room for hours`, () => {
+  const spec = new Map(keys(lines(pipeline(CI)), 4, /^  spec:\s*$/));
+  assert.equal(spec.get("timeout"), "12h");
+});
+
 // They share one large server with the other trees' runs (zaru ITEM-1341).
 test(`${CI}: of every two steps, one waits for the other`, () => {
   const needs = (state) =>

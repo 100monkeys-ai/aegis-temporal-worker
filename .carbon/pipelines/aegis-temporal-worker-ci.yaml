@@ -61,6 +61,9 @@ spec:
     labels:
       pipeline: aegis-temporal-worker-ci
   spec:
+    # The time a step waits for room counts against the run, and a run that names
+    # no limit ends after 6 hours (AEGIS ADR-015, Update of 2026-12-23).
+    timeout: 12h
     initial_state: START
     states:
       # The steps run one after another, the short ones first: they share one
