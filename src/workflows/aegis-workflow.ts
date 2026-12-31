@@ -686,7 +686,11 @@ const workspaceActivities = proxyActivities<{
 
 /**
  * How long a run's shared volume (AEGIS ADR-050) is kept should its run's
- * end fail to destroy it: a day, so it outlives the longest run.
+ * end fail to destroy it: a day from when it was made, the most a node
+ * allows by default (`spec.storage.seaweedfs.max_ttl_hours`). It does not
+ * bound the run: the orchestrator's clean-up leaves the volume of a run that
+ * is on record and has not ended, however long the run takes
+ * (aegis-architecture ITEM-652).
  */
 const SHARED_VOLUME_TTL_HOURS = 24;
 
