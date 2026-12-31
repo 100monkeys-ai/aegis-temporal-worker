@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  CACHE_KEY_HELPERS,
   MAX_BLOCKS,
   MAX_BLOCKS_WITHIN,
   MAX_CALLS_WITHIN,
@@ -153,6 +154,26 @@ describe("a template within its limits", () => {
     expect(
       renderWithinLimits(long, DATA, false, new TemplateUse(1, false)),
     ).toHaveLength(long.length);
+  });
+
+  it("names files to be hashed in a cache key, and nowhere else", () => {
+    const key = (template: string) =>
+      renderWithinLimits(
+        template,
+        DATA,
+        false,
+        new TemplateUse(),
+        CACHE_KEY_HELPERS,
+      );
+    expect(key('{{lower "N"}}-{{hash_files "a b" "c)@d"}}')).toBe(
+      "n-@files(f=a%20b&f=c)%40d)@",
+    );
+    for (const none of ["{{hash_files n}}", '{{hash_files ""}}']) {
+      expect(() => key(none)).toThrow("the paths of files");
+    }
+    expect(() =>
+      renderWithinLimits('{{hash_files "a"}}', DATA, false),
+    ).toThrow();
   });
 
   it("has a limit on what its helpers make", () => {

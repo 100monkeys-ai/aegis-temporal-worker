@@ -267,6 +267,33 @@ const strictTemplates = Handlebars.create();
   };
 }
 
+/** Helpers that only some templates have, by name. */
+export type TemplateHelpers = Readonly<
+  Record<string, Handlebars.HelperDelegate>
+>;
+
+/**
+ * What a cache key has beside the other helpers (AEGIS ADR-050 E11):
+ * `{{hash_files "apps/web/package-lock.json"}}`. The worker holds no files, so
+ * the helper names them, encoded, between `@files(` and `)@`; the orchestrator
+ * puts their hash there from the run's tree. In any other template it is a
+ * missing helper.
+ */
+export const CACHE_KEY_HELPERS: TemplateHelpers = {
+  hash_files: counted("hash_files", (...args: unknown[]) => {
+    // Handlebars passes its own options last.
+    const files = args.slice(0, -1);
+    if (
+      files.length === 0 ||
+      !files.every((file) => typeof file === "string" && file !== "")
+    ) {
+      throw new Error("hash_files takes the paths of files in the run's tree");
+    }
+    const named = files.map((file) => `f=${encodeURIComponent(String(file))}`);
+    return new Handlebars.SafeString(`@files(${named.join("&")})@`);
+  }),
+};
+
 interface TemplateNode {
   type: string;
   body?: TemplateNode[];
@@ -327,13 +354,15 @@ function checkShape(template: TemplateNode): void {
 /**
  * `template` rendered with `context`, strictly. Throws {@link TemplateRefused}
  * for a template over a limit, and the engine's own error for one it cannot
- * read or render. It is counted with the other templates of `use`.
+ * read or render. It is counted with the other templates of `use`, and has
+ * `helpers` beside those that every template has.
  */
 export function renderWithinLimits(
   template: string,
   context: unknown,
   noEscape: boolean,
   use = new TemplateUse(),
+  helpers: TemplateHelpers = {},
 ): string {
   if (typeof template !== "string") throw new Error("a template is a text");
   if (use.refused) throw use.refused;
@@ -349,6 +378,7 @@ export function renderWithinLimits(
   use.written = 0;
   const text = strictTemplates.compile(program, { strict: true, noEscape })(
     context,
+    { helpers: { ...helpers } },
   );
   if (!use.limited) return text;
   if (text.length > MAX_TEXT_LENGTH) tooLong();

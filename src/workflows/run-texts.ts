@@ -9,6 +9,7 @@ import {
   TemplateRefused,
   TemplateUse,
 } from "./templates.js";
+import type { TemplateHelpers } from "./templates.js";
 
 const MIB = 1024 * 1024;
 
@@ -25,15 +26,17 @@ export class RunTexts {
   /** What each key the run's states wrote weighs. */
   private readonly kept = new Map<string, number>();
 
-  /** `template` rendered with `context`, counted for `use`. */
+  /** `template` rendered with `context` and, beside the helpers every template
+   *  has, `helpers`; counted for `use`. */
   render(
     template: string,
     context: unknown,
     noEscape: boolean,
     use: TemplateUse,
+    helpers?: TemplateHelpers,
   ): string {
     try {
-      return renderWithinLimits(template, context, noEscape, use);
+      return renderWithinLimits(template, context, noEscape, use, helpers);
     } catch (err) {
       if (!(err instanceof TemplateRefused) || this.refuses()) throw err;
       return renderWithinLimits(
@@ -41,6 +44,7 @@ export class RunTexts {
         context,
         noEscape,
         new TemplateUse(0, false),
+        helpers,
       );
     }
   }

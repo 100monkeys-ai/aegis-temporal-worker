@@ -481,6 +481,42 @@ describe("aegis_workflow container orchestration behavior", () => {
       });
     });
 
+    // AEGIS ADR-050 E11: the worker holds no files, so a key names them for
+    // the orchestrator, which holds the run's tree and hashes them there.
+    it("names the files a key is hashed by, for the orchestrator to hash", async () => {
+      activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+        baseDefinition(
+          {
+            TEST: {
+              kind: "ContainerRun",
+              container_run_name: "test",
+              container_run_image: "node:24",
+              container_run_command: ["npm", "test"],
+              cache: {
+                key: 'npm-{{hash_files "apps/web/package-lock.json"}}',
+                restore_keys: ['{{input.os}}-{{hash_files "a b" "c)@d"}}', "npm-"],
+                paths: ["/root/.npm"],
+              },
+              transitions: [],
+            },
+          },
+          "TEST",
+        ),
+      );
+      activityMocks.executeContainerRunActivity.mockResolvedValue(ok);
+
+      await aegis_workflow({ workflow_id: "wf-1", input: { os: "alpine" } });
+
+      const sent = activityMocks.executeContainerRunActivity.mock.calls[0][0];
+      expect(sent.cache.key).toBe(
+        "npm-@files(f=apps%2Fweb%2Fpackage-lock.json)@",
+      );
+      expect(sent.cache.restore_keys).toEqual([
+        "alpine-@files(f=a%20b&f=c)%40d)@",
+        "npm-",
+      ]);
+    });
+
     it("reports what became of the cache in the state's result", async () => {
       activityMocks.fetchWorkflowDefinition.mockResolvedValue(
         baseDefinition(

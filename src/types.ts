@@ -113,7 +113,7 @@ export interface ContainerRunConfig {
 /**
  * A step's dependency cache (AEGIS ADR-050, Update of 2026-12-21, E7): `key`
  * and each of `restore_keys` are templates the worker renders when the step
- * starts.
+ * starts. They alone may hold `{{hash_files "<path>"}}` (E11).
  */
 export interface StepCache {
   key: string;

@@ -34,7 +34,13 @@ import type { PublishEventParams } from "../activities/event-activities.js";
 import { RunGroups } from "./concurrency-group.js";
 import { customTransitionTemplate } from "./custom-expression.js";
 import { MOST_FEEDBACK, RunTexts } from "./run-texts.js";
-import { MAX_TEXT_LENGTH, TemplateRefused, TemplateUse } from "./templates.js";
+import {
+  CACHE_KEY_HELPERS,
+  MAX_TEXT_LENGTH,
+  TemplateRefused,
+  TemplateUse,
+} from "./templates.js";
+import type { TemplateHelpers } from "./templates.js";
 import {
   buildHostQueue,
   buildHostWaitSeconds,
@@ -2327,8 +2333,12 @@ async function executeState(
   buildHost: RunBuildHost = {},
   visit = 1,
 ): Promise<any> {
-  const { renderTemplate, renderTemplateRaw, renderCommandElement } =
-    templatesOf(texts);
+  const {
+    renderTemplate,
+    renderTemplateRaw,
+    renderCommandElement,
+    renderCacheKey,
+  } = templatesOf(texts);
   switch (state.kind) {
     case "Agent":
       if (!state.agent || !state.input)
@@ -2900,7 +2910,7 @@ async function executeState(
         workflow_execution_id: executionId,
         network: state.container_run_network,
         cache: renderStepCache(state.cache, (text) =>
-          renderTemplate(text, blackboard),
+          renderCacheKey(text, blackboard),
         ),
         artifacts: state.artifacts,
         // The state's declared user and read-only root (AEGIS ADR-087 D5,
@@ -3033,7 +3043,7 @@ async function executeState(
         shell: step.shell,
         network: step.network,
         cache: renderStepCache(step.cache, (text) =>
-          renderTemplate(text, blackboard),
+          renderCacheKey(text, blackboard),
         ),
         artifacts: step.artifacts,
         // The step's declared user and read-only root (AEGIS ADR-087 D5,
@@ -3487,13 +3497,18 @@ function templatesOf(texts: RunTexts, most = MOST_SENT) {
    * ADR-031 "Error Handling Strategy"). A template over a limit throws
    * {@link TemplateRefused}, which fails its state.
    */
-  const renderStrict = (tmpl: string, ctx: any, noEscape: boolean): string => {
+  const renderStrict = (
+    tmpl: string,
+    ctx: any,
+    noEscape: boolean,
+    helpers?: TemplateHelpers,
+  ): string => {
     // Expose the full context under a `blackboard` key so workflow YAML templates
     // can reference state results via either `{{EXECUTE_CODE.output.stdout}}` or
     // `{{blackboard.EXECUTE_CODE.output.stdout}}`.
     const enrichedCtx = { ...ctx, blackboard: ctx };
     try {
-      return texts.render(tmpl, enrichedCtx, noEscape, use);
+      return texts.render(tmpl, enrichedCtx, noEscape, use, helpers);
     } catch (err) {
       if (err instanceof TemplateRefused) throw err;
       const error = err instanceof Error ? err.message : String(err);
@@ -3523,7 +3538,16 @@ function templatesOf(texts: RunTexts, most = MOST_SENT) {
   ): string =>
     shell ? renderTemplate(tmpl, ctx) : renderTemplateRaw(tmpl, ctx);
 
-  return { renderTemplate, renderTemplateRaw, renderCommandElement };
+  /** A cache key, or a restore key: it alone may name files to be hashed. */
+  const renderCacheKey: Render = (tmpl, ctx) =>
+    renderStrict(tmpl, ctx, false, CACHE_KEY_HELPERS);
+
+  return {
+    renderTemplate,
+    renderTemplateRaw,
+    renderCommandElement,
+    renderCacheKey,
+  };
 }
 
 /** How many levels a declared output may have. */
