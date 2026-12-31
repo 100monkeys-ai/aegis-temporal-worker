@@ -7132,6 +7132,231 @@ describe("a state's timeout bounds its step", () => {
     );
   });
 
+  // zaru ITEM-823: a step's cache is put in before it starts and read out
+  // after it ended, and its artifacts are read and sent after it ended. That
+  // is not the step's own time, which its state's bound still holds.
+  describe("with a cache or artifacts", () => {
+    const cache = { key: "npm-1", paths: ["/root/.npm"] };
+    const artifacts = { name: "report", paths: ["/out/report"] };
+    const passed = {
+      exit_code: 0,
+      stdout: "",
+      stderr: "",
+      duration_ms: 1,
+      attempts: 1,
+    };
+    const MARK = "step-files-wait:BUILD:1";
+
+    afterEach(() => {
+      patchModel.passedBefore.clear();
+      patchModel.asked = undefined;
+    });
+
+    /** A state of 600 s that runs one step, or its `steps` side by side. */
+    function build(extra: Record<string, unknown>, steps?: unknown[]) {
+      activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+        baseDefinition(
+          {
+            BUILD: {
+              ...(steps
+                ? {
+                    kind: "ParallelContainerRun",
+                    parallel_container_steps: steps,
+                  }
+                : {
+                    kind: "ContainerRun",
+                    container_run_image: "alpine",
+                    container_run_command: ["true"],
+                  }),
+              timeout: "600s",
+              ...extra,
+              transitions: [
+                { condition: "on_success", target: "DONE" },
+                { condition: "on_failure", target: "RECOVER" },
+              ],
+            },
+            DONE: {
+              kind: "Action",
+              action: "update_blackboard",
+              transitions: [],
+            },
+            RECOVER: {
+              kind: "Action",
+              action: "update_blackboard",
+              transitions: [],
+            },
+          } as TemporalWorkflowDefinition["states"],
+          "BUILD",
+        ),
+      );
+    }
+
+    /** The limits the state's activity was given. */
+    const limitsOf = (activity: string) =>
+      activityProxyReads
+        .filter((read) => read.activity === activity)
+        .map(
+          (read) =>
+            (read.options as { startToCloseTimeout?: string })
+              .startToCloseTimeout,
+        );
+
+    it.each([
+      ["a cache", { cache }, "1260 seconds"],
+      ["artifacts", { artifacts }, "2760 seconds"],
+      ["both", { cache, artifacts }, "3360 seconds"],
+    ])(
+      "gives a ContainerRun state's activity more time for %s, and its step none",
+      async (_case, extra, limit) => {
+        build(extra);
+        const began = now;
+        activityMocks.executeContainerRunActivity.mockResolvedValue(passed);
+
+        const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+        expect(result.final_state).toBe("DONE");
+        expect(limitsOf("executeContainerRunActivity")).toEqual([limit]);
+        const sent = activityMocks.executeContainerRunActivity.mock.calls[0][0];
+        expect(sent.resources.timeout).toBe("600s");
+        expect(sent.own_time_ends_at).toBe(began + 600_000);
+      },
+    );
+
+    it("gives steps side by side the time of the one that needs the most", async () => {
+      const step = { image: "alpine", command: ["true"] };
+      build({}, [
+        { ...step, name: "a", cache },
+        { ...step, name: "b", artifacts },
+        { ...step, name: "c" },
+      ]);
+      const began = now;
+      activityMocks.executeParallelContainerRunActivity.mockResolvedValue({
+        results: ["a", "b", "c"].map((name) => ({ name, ...passed })),
+        completion: "all_succeed",
+        overall_success: true,
+        succeeded: 3,
+        failed: 0,
+      });
+
+      const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+      expect(result.final_state).toBe("DONE");
+      expect(limitsOf("executeParallelContainerRunActivity")).toEqual([
+        "2760 seconds",
+      ]);
+      const sent =
+        activityMocks.executeParallelContainerRunActivity.mock.calls[0][0];
+      expect(sent.own_time_ends_at).toBe(began + 600_000);
+      for (const { resources } of sent.steps) {
+        expect(resources.timeout).toBe("600s");
+      }
+    });
+
+    it.each([
+      ["cache", { cache }, 5],
+      ["artifacts", { artifacts }, 31],
+    ])("waits on for a step's %s", async (_what, files, minutes) => {
+      build(files);
+      const answered = now + 600_000 + minutes * 60_000;
+      let answer = () => {};
+      activityMocks.executeContainerRunActivity.mockReturnValue(
+        new Promise((resolve) => {
+          answer = () => resolve(passed);
+        }),
+      );
+      vi.mocked(condition).mockImplementation(async (predicate, timeout) => {
+        for (let i = 0; i < 50; i++) {
+          if (predicate()) return true;
+          await Promise.resolve();
+        }
+        if (typeof timeout === "number" && now + timeout < answered) {
+          now += timeout;
+          return false;
+        }
+        now = answered;
+        answer();
+        for (let i = 0; i < 50; i++) {
+          if (predicate()) return true;
+          await Promise.resolve();
+        }
+        return predicate();
+      });
+
+      const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+      expect(scopeCancels).toHaveLength(0);
+      expect(result.final_state).toBe("DONE");
+    });
+
+    it("ends the state that is never answered after that time", async () => {
+      build({ cache });
+      activityMocks.executeContainerRunActivity.mockImplementation(hang);
+
+      const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+      expect(scopeCancels).toHaveLength(1);
+      expect(result.final_state).toBe("RECOVER");
+      expect(result.blackboard?.BUILD.error).toBe(
+        "State BUILD timed out after 1200 s",
+      );
+    });
+
+    it("fails a step whose own time ran out as a step cut at its bound", async () => {
+      build({ cache });
+      activityMocks.executeContainerRunActivity.mockRejectedValue(
+        new Error("Activity task failed", {
+          cause: Object.assign(
+            new Error("Container step timed out after 600s"),
+            { type: "ContainerStepOutOfTime" },
+          ),
+        }),
+      );
+
+      const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+      expect(result.final_state).toBe("RECOVER");
+      expect(result.blackboard?.BUILD).toEqual({
+        status: "failed",
+        error: "State BUILD timed out after 600 s",
+        timed_out: true,
+      });
+    });
+
+    // Temporal repeats a visit made on an older worker from its history,
+    // whose timer stands at the bound.
+    it("repeats a visit an older worker made with the end it had", async () => {
+      patchModel.passedBefore.add(MARK);
+      build({ cache, artifacts });
+      activityMocks.executeContainerRunActivity.mockImplementation(hang);
+
+      const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+      expect(result.blackboard?.BUILD.error).toBe(
+        "State BUILD timed out after 600 s",
+      );
+      expect(limitsOf("executeContainerRunActivity")).toEqual(["660 seconds"]);
+      const sent = activityMocks.executeContainerRunActivity.mock.calls[0][0];
+      expect(sent.own_time_ends_at).toBeUndefined();
+    });
+
+    it("holds a step that has neither as before, and leaves no mark", async () => {
+      const marks: string[] = [];
+      patchModel.asked = (mark) => marks.push(mark);
+      build({});
+      activityMocks.executeContainerRunActivity.mockImplementation(hang);
+
+      const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+      expect(result.blackboard?.BUILD.error).toBe(
+        "State BUILD timed out after 600 s",
+      );
+      expect(limitsOf("executeContainerRunActivity")).toEqual(["660 seconds"]);
+      expect(marks).not.toContain(MARK);
+      const sent = activityMocks.executeContainerRunActivity.mock.calls[0][0];
+      expect(sent.own_time_ends_at).toBeUndefined();
+    });
+  });
+
   it("gives a host_state_apply step, whose approval is waited for apart, a bound past the gate's 72 hours", async () => {
     activityMocks.fetchWorkflowDefinition.mockResolvedValue(
       baseDefinition(

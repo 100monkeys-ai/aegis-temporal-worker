@@ -55,6 +55,7 @@ import {
   once,
   SendingRoom,
 } from "../step-outputs.js";
+import { ranOutOfTime, stepFilesSeconds } from "../step-time.js";
 
 /** A step's cache, its keys rendered against the blackboard (AEGIS ADR-050,
  *  Update of 2026-12-21, E7 item 1). */
@@ -197,8 +198,10 @@ function parallelAgentsActivity(limitSeconds: number) {
  * The activities that run a ContainerRun or ParallelContainerRun state: their
  * limit is the state's bound plus a margin, so the state's timeout, which
  * the container's own timeout never outlasts, ends the step, not the ten
- * minutes of the other activities. With `taskQueue`, they run on the build
- * host whose unpushed image the state uses (AEGIS ADR-174 D6).
+ * minutes of the other activities. A state that may wait beyond its bound for
+ * its steps' cache and artifacts gives its end here instead, so its activity
+ * waits as long. With `taskQueue`, they run on the build host whose unpushed
+ * image the state uses (AEGIS ADR-174 D6).
  */
 function containerRunActivities(boundSeconds: number, taskQueue?: string) {
   return proxyActivities<typeof activities>({
@@ -444,6 +447,8 @@ export const STATE_TIMEOUT_DEFAULT_SECONDS = 3600;
  * activity), so a step is never cut before its own limit.
  */
 class StateBound {
+  /** When the state began, in ms. */
+  readonly startedAt = Date.now();
   readonly declared: boolean;
   seconds: number;
   /** What the step may wait beyond the bound, in seconds. */
@@ -469,6 +474,29 @@ class StateBound {
   /** When the state ends, in seconds after it began. */
   get end(): number {
     return this.seconds + this.waits;
+  }
+
+  /** When the bound is reached, in ms, for a step that may wait beyond it. */
+  get ownTimeEndsAt(): number | undefined {
+    return this.waits > 0 ? this.startedAt + this.seconds * 1000 : undefined;
+  }
+}
+
+/**
+ * Lets a container state wait beyond its bound for its steps' cache and
+ * artifacts (zaru ITEM-823). No try of a step starts after the bound: their
+ * activity is told when that is. A visit made on an older worker keeps the end
+ * its history has, and a state whose steps have neither leaves no mark.
+ */
+function mayWaitForStepFiles(
+  bound: StateBound,
+  steps: Parameters<typeof stepFilesSeconds>[0],
+  stateName: string,
+  visit: number,
+): void {
+  const seconds = stepFilesSeconds(steps);
+  if (seconds > 0 && visitTakes("step-files-wait", stateName, visit)) {
+    bound.mayWait(seconds);
   }
 }
 
@@ -537,7 +565,9 @@ function containerResourcesWithin(
  * otherwise fails. A Human state is bounded by its own wait, whose timeout
  * answers its default_response. An ImageBuild state lasts longer than its bound
  * by the time it may wait for another build, and its build, which stops at the
- * bound itself, does not.
+ * bound itself, does not. A container state lasts longer by the time its steps'
+ * cache and artifacts may take; a step whose own time ran out fails as one that
+ * is cut at the bound.
  */
 async function runWithinStateTimeout(
   state: WorkflowState,
@@ -547,7 +577,13 @@ async function runWithinStateTimeout(
   const bound = new StateBound(state.timeout);
   if (state.kind === "Human") return await step(bound);
 
-  const startedAt = Date.now();
+  const timedOut = (seconds: number) => {
+    const failure = `State ${stateName} timed out after ${seconds} s`;
+    if (state.transitions?.some((t) => t.condition === "on_failure")) {
+      return { status: "failed" as const, error: failure, timed_out: true };
+    }
+    throw new Error(failure);
+  };
   const scope = new CancellationScope();
   let settled = false;
   const outcome = scope.run(() => step(bound));
@@ -560,22 +596,25 @@ async function runWithinStateTimeout(
     },
   );
   for (;;) {
-    if (settled) return await outcome;
+    if (settled) break;
     const end = bound.end;
-    const remainingMs = startedAt + end * 1000 - Date.now();
+    const remainingMs = bound.startedAt + end * 1000 - Date.now();
     if (remainingMs <= 0) break;
     // Wakes when the step ends, when the state's end moves (an omitted timeout
     // widens to the step's own limit, a build may wait), or at that end.
     await condition(() => settled || bound.end !== end, remainingMs);
   }
-  if (settled) return await outcome;
+  if (settled) {
+    try {
+      return await outcome;
+    } catch (error) {
+      if (!ranOutOfTime(error)) throw error;
+      return timedOut(bound.seconds);
+    }
+  }
 
   scope.cancel();
-  const failure = `State ${stateName} timed out after ${bound.end} s`;
-  if (state.transitions?.some((t) => t.condition === "on_failure")) {
-    return { status: "failed" as const, error: failure, timed_out: true };
-  }
-  throw new Error(failure);
+  return timedOut(bound.end);
 }
 
 const {
@@ -2742,6 +2781,7 @@ async function executeState(
           `Invalid ContainerRun state '${stateName}': missing image or command`,
         );
       }
+      mayWaitForStepFiles(bound, [state], stateName, visit);
 
       const renderedImage = renderTemplate(
         state.container_run_image,
@@ -2801,7 +2841,7 @@ async function executeState(
       }
 
       const crResult = await containerRunActivities(
-        bound.seconds,
+        bound.end,
         taskQueue,
       ).executeContainerRunActivity({
         execution_id: executionId,
@@ -2834,6 +2874,7 @@ async function executeState(
         read_only_root_filesystem:
           state.container_run_read_only_root_filesystem ?? false,
         most_answered: room.answer(),
+        own_time_ends_at: bound.ownTimeEndsAt,
       });
 
       if (crResult.exit_code === 0) {
@@ -2919,6 +2960,12 @@ async function executeState(
           `Invalid ParallelContainerRun state '${stateName}': no steps defined`,
         );
       }
+      mayWaitForStepFiles(
+        bound,
+        state.parallel_container_steps,
+        stateName,
+        visit,
+      );
 
       // The step's own limit: its longest container's timeout.
       for (const step of state.parallel_container_steps) {
@@ -2971,7 +3018,7 @@ async function executeState(
       }
 
       const pcrResult = await containerRunActivities(
-        bound.seconds,
+        bound.end,
         taskQueue,
       ).executeParallelContainerRunActivity({
         execution_id: executionId,
@@ -2981,6 +3028,7 @@ async function executeState(
         securityContextName,
         tenant_id: (blackboard.tenant_id as string | undefined) || undefined,
         most_answered: room.answer(),
+        own_time_ends_at: bound.ownTimeEndsAt,
       });
 
       const byStep = Object.fromEntries(

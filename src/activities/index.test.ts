@@ -673,6 +673,302 @@ describe("executeContainerRunActivity", () => {
     },
   );
 
+  // zaru ITEM-823: a state may last longer than its bound for its steps'
+  // cache and artifacts. Its steps may not: without this, a step that ran
+  // into its limit would be tried again in that time.
+  describe("with an end of the step's own time", () => {
+    const NOW = 1_800_000_000_000;
+    const timedOut = grpcError(4, "Container step timed out after 600s");
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      vi.setSystemTime(NOW);
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    const parallel = (own_time_ends_at: number) =>
+      activitiesModule.executeParallelContainerRunActivity({
+        execution_id: "wf-exec-8",
+        state_name: "TEST",
+        steps: ["a", "b"].map((name) => ({
+          name,
+          image: "rust:1",
+          command: ["true"],
+          resources: { timeout: "600s" },
+        })),
+        completion: "best_effort",
+        own_time_ends_at,
+      });
+
+    it.each([
+      ["what is left of it", "600s", "300s"],
+      ["its own shorter limit", "60s", "60s"],
+    ])("gives a try %s", async (_case, timeout, sent) => {
+      executeContainerRunMock.mockResolvedValue({ exit_code: 0 });
+
+      await activitiesModule.executeContainerRunActivity({
+        ...step,
+        resources: { memory: "1Gi", timeout },
+        own_time_ends_at: NOW + 300_000,
+      });
+
+      // The orchestrator is not told of the end itself.
+      expect(executeContainerRunMock.mock.calls[0][0]).toEqual({
+        ...step,
+        resources: { memory: "1Gi", timeout: sent },
+        max_attempts: 1,
+      });
+    });
+
+    it("makes a step's tries itself, and none after it", async () => {
+      executeContainerRunMock.mockResolvedValue({ exit_code: 0 });
+      executeContainerRunMock.mockImplementationOnce(async () => {
+        vi.setSystemTime(NOW + 600_000);
+        throw timedOut;
+      });
+
+      await expect(
+        activitiesModule.executeContainerRunActivity({
+          ...step,
+          max_attempts: 3,
+          own_time_ends_at: NOW + 600_000,
+        }),
+      ).rejects.toMatchObject({
+        nonRetryable: true,
+        type: "ContainerStepOutOfTime",
+      });
+
+      expect(executeContainerRunMock).toHaveBeenCalledTimes(1);
+      expect(executeContainerRunMock.mock.calls[0][0].max_attempts).toBe(1);
+    });
+
+    it("gives the next try what is left, and counts it", async () => {
+      executeContainerRunMock.mockResolvedValue({ exit_code: 0, attempts: 1 });
+      executeContainerRunMock.mockImplementationOnce(async () => {
+        vi.setSystemTime(NOW + 100_000);
+        throw grpcError(13, "Docker error: gone");
+      });
+
+      const running = activitiesModule.executeContainerRunActivity({
+        ...step,
+        resources: { timeout: "600s" },
+        max_attempts: 3,
+        own_time_ends_at: NOW + 600_000,
+      });
+      await vi.advanceTimersByTimeAsync(1_000);
+
+      expect(await running).toMatchObject({ exit_code: 0, attempts: 2 });
+      expect(
+        executeContainerRunMock.mock.calls.map((c) => c[0].resources.timeout),
+      ).toEqual(["600s", "499s"]);
+    });
+
+    it("makes as many tries as the step may have", async () => {
+      executeContainerRunMock.mockRejectedValue(timedOut);
+
+      const failed = activitiesModule
+        .executeContainerRunActivity({
+          ...step,
+          max_attempts: 3,
+          own_time_ends_at: NOW + 600_000,
+        })
+        .catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(3_000);
+
+      expect(await failed).toBe(timedOut);
+      expect(executeContainerRunMock).toHaveBeenCalledTimes(3);
+    });
+
+    it("starts no try when it ends while the step waits for one", async () => {
+      executeContainerRunMock.mockImplementation(async () => {
+        vi.setSystemTime(NOW + 599_500);
+        throw grpcError(13, "Docker error: gone");
+      });
+
+      const failed = activitiesModule
+        .executeContainerRunActivity({
+          ...step,
+          max_attempts: 3,
+          own_time_ends_at: NOW + 600_000,
+        })
+        .catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(1_000);
+
+      expect(await failed).toMatchObject({ type: "ContainerStepOutOfTime" });
+      expect(executeContainerRunMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("ends a step cancelled while it waits for its next try", async () => {
+      const controller = new AbortController();
+      activityContext.current = {
+        info: {},
+        heartbeat: vi.fn(),
+        cancellationSignal: controller.signal,
+      };
+      executeContainerRunMock.mockRejectedValue(
+        grpcError(13, "Docker error: gone"),
+      );
+      try {
+        const failed = activitiesModule
+          .executeContainerRunActivity({
+            ...step,
+            max_attempts: 3,
+            own_time_ends_at: NOW + 600_000,
+          })
+          .catch((error: unknown) => error);
+        await vi.advanceTimersByTimeAsync(500);
+        controller.abort(new CancelledFailure("CANCELLED"));
+
+        expect(await failed).toBeInstanceOf(CancelledFailure);
+        expect(executeContainerRunMock).toHaveBeenCalledTimes(1);
+      } finally {
+        activityContext.current = undefined;
+      }
+    });
+
+    it("asks a refused step once, whatever tries it may have", async () => {
+      executeContainerRunMock.mockRejectedValue(
+        grpcError(9, "no address came free"),
+      );
+
+      await expect(
+        activitiesModule.executeContainerRunActivity({
+          ...step,
+          max_attempts: 3,
+          own_time_ends_at: NOW + 600_000,
+        }),
+      ).rejects.toMatchObject({ type: "ContainerStepRefused" });
+      expect(executeContainerRunMock).toHaveBeenCalledTimes(1);
+    });
+
+    // The step ended in time; its cache and artifacts were read out after.
+    it("takes the answer of a step that comes after it", async () => {
+      executeContainerRunMock.mockImplementation(async () => {
+        vi.setSystemTime(NOW + 700_000);
+        return { exit_code: 0 };
+      });
+
+      const answer = await activitiesModule.executeContainerRunActivity({
+        ...step,
+        max_attempts: 3,
+        own_time_ends_at: NOW + 600_000,
+      });
+
+      expect(answer.exit_code).toBe(0);
+    });
+
+    it("gives each of the parallel steps what is left of it", async () => {
+      executeContainerRunMock.mockResolvedValue({ exit_code: 0 });
+
+      await parallel(NOW + 300_000);
+
+      expect(
+        executeContainerRunMock.mock.calls.map((c) => c[0].resources.timeout),
+      ).toEqual(["300s", "300s"]);
+    });
+
+    it("does not try a step again that failed after it", async () => {
+      executeContainerRunMock.mockImplementation(async () => {
+        vi.setSystemTime(NOW + 600_000);
+        throw timedOut;
+      });
+
+      await expect(
+        activitiesModule.executeContainerRunActivity({
+          ...step,
+          own_time_ends_at: NOW + 600_000,
+        }),
+      ).rejects.toMatchObject({
+        nonRetryable: true,
+        type: "ContainerStepOutOfTime",
+        message: "Container step timed out after 600s",
+      });
+    });
+
+    it("starts no step after it", async () => {
+      const late = {
+        nonRetryable: true,
+        type: "ContainerStepOutOfTime",
+      };
+      await expect(
+        activitiesModule.executeContainerRunActivity({
+          ...step,
+          own_time_ends_at: NOW,
+        }),
+      ).rejects.toMatchObject(late);
+      await expect(parallel(NOW)).rejects.toMatchObject(late);
+      expect(executeContainerRunMock).not.toHaveBeenCalled();
+    });
+
+    it("leaves a failure before it to the activity's retries", async () => {
+      executeContainerRunMock.mockRejectedValue(timedOut);
+
+      await expect(
+        activitiesModule.executeContainerRunActivity({
+          ...step,
+          own_time_ends_at: NOW + 1_000,
+        }),
+      ).rejects.toBe(timedOut);
+    });
+
+    it("answers a refusal after it with the orchestrator's sentence", async () => {
+      executeContainerRunMock.mockImplementation(async () => {
+        vi.setSystemTime(NOW + 600_000);
+        throw grpcError(9, "no address came free");
+      });
+
+      await expect(
+        activitiesModule.executeContainerRunActivity({
+          ...step,
+          own_time_ends_at: NOW + 600_000,
+        }),
+      ).rejects.toMatchObject({
+        type: "ContainerStepRefused",
+        message: "no address came free",
+      });
+    });
+
+    it("fails parallel steps when one failed after it, whatever they complete on", async () => {
+      executeContainerRunMock.mockImplementation(async ({ name }) => {
+        if (name === "a") return { exit_code: 0, stdout: "", stderr: "" };
+        vi.setSystemTime(NOW + 600_000);
+        throw timedOut;
+      });
+
+      await expect(parallel(NOW + 600_000)).rejects.toMatchObject({
+        nonRetryable: true,
+        type: "ContainerStepOutOfTime",
+      });
+    });
+
+    it("fails parallel steps when one is refused after it", async () => {
+      executeContainerRunMock.mockImplementation(async ({ name }) => {
+        if (name === "a") return { exit_code: 0, stdout: "", stderr: "" };
+        vi.setSystemTime(NOW + 600_000);
+        throw grpcError(9, "no address came free");
+      });
+
+      await expect(parallel(NOW + 600_000)).rejects.toMatchObject({
+        nonRetryable: true,
+        type: "ContainerStepRefused",
+        message: "no address came free",
+      });
+    });
+
+    it("answers a parallel step that failed before it as before", async () => {
+      executeContainerRunMock.mockImplementation(async ({ name }) => {
+        if (name === "b") throw timedOut;
+        return { exit_code: 0, stdout: "", stderr: "" };
+      });
+
+      const answer = await parallel(NOW + 600_000);
+
+      expect(answer).toMatchObject({ succeeded: 1, failed: 1 });
+    });
+  });
+
   it("leaves a transport error to the activity's retries", async () => {
     const unavailable = grpcError(14, "connection refused");
     executeContainerRunMock.mockRejectedValue(unavailable);

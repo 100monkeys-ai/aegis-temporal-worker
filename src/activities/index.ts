@@ -3,7 +3,11 @@
  * Activities call back to Rust services via gRPC
  */
 
-import { ApplicationFailure, Context } from "@temporalio/activity";
+import {
+  ApplicationFailure,
+  CancelledFailure,
+  Context,
+} from "@temporalio/activity";
 import { logger } from "../logger.js";
 import { aegisRuntimeClient, cancelAgentExecution } from "../grpc/client.js";
 import { getServiceToken } from "../auth/token-manager.js";
@@ -32,6 +36,11 @@ import type {
 import { fetchWorkflowDefinition } from "./workflow-activities.js";
 import { advertisedNodeTaskQueue } from "../placement.js";
 import { fitted } from "../step-outputs.js";
+import {
+  isOver,
+  resourcesUntil,
+  STEP_OUT_OF_TIME,
+} from "../step-time.js";
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -1351,10 +1360,91 @@ export async function destroyWorkspaceVolumeActivity(params: {
  * Any other error is thrown as it came, for the activity's retries.
  */
 function refusalOf(error: unknown, type: string): unknown {
-  const { code, details } = error as { code?: number; details?: string };
-  return code === 9 || code === 3
+  const { details } = error as { details?: string };
+  return isRefusal(error)
     ? ApplicationFailure.nonRetryable(details ?? String(error), type)
     : error;
+}
+
+function isRefusal(error: unknown): boolean {
+  const { code } = error as { code?: number };
+  return code === 9 || code === 3;
+}
+
+/**
+ * What a container step's activity throws for a failed call, once the step's
+ * own time, if its end is given, is over: a failure Temporal does not try
+ * again, since the activity's limit then only leaves room for the step's cache
+ * and artifacts. A refusal and a cancellation stay what they are.
+ */
+function stepFailure(error: unknown, ownTimeEndsAt: number | undefined) {
+  const failure = refusalOf(error, "ContainerStepRefused");
+  if (
+    failure !== error ||
+    error instanceof CancelledFailure ||
+    !isOver(ownTimeEndsAt)
+  ) {
+    return failure;
+  }
+  const { details } = error as { details?: string };
+  return ApplicationFailure.nonRetryable(
+    details ?? (error instanceof Error ? error.message : String(error)),
+    STEP_OUT_OF_TIME,
+  );
+}
+
+/** Refuses to start a step whose own time is over. */
+function startsWithin(ownTimeEndsAt: number | undefined): void {
+  if (!isOver(ownTimeEndsAt)) return;
+  throw ApplicationFailure.nonRetryable(
+    "the state's time was over before the step could be started",
+    STEP_OUT_OF_TIME,
+  );
+}
+
+/**
+ * Runs a container step whose own time ends at `endsAt`. The tries are made
+ * here and not by the orchestrator, which knows of no end: it is asked for one
+ * at a time, with what is left as its limit, and for none after the end. They
+ * are otherwise as the orchestrator makes them: a step that ended, with
+ * whatever exit code, or was refused is not tried again, and the wait before
+ * the next try grows by a second each time, to 30 at most.
+ *
+ * An answer is taken whenever it comes. The step ended in time, and its cache
+ * and artifacts were read out after.
+ */
+async function executeWithin(
+  endsAt: number,
+  params: ExecuteContainerRunRequest,
+  signal: AbortSignal | undefined,
+): Promise<ExecuteContainerRunResponse> {
+  const tries = params.max_attempts ?? 1;
+  const isEnded = () => signal?.aborted || isOver(endsAt);
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const response = await aegisRuntimeClient.executeContainerRun(
+        {
+          ...params,
+          resources: resourcesUntil(params.resources, endsAt),
+          max_attempts: 1,
+        },
+        containerStepCall(),
+        signal,
+      );
+      return attempt === 1 ? response : { ...response, attempts: attempt };
+    } catch (error) {
+      if (attempt >= tries || isRefusal(error) || isEnded()) throw error;
+      logger.warn(
+        { error, state_name: params.state_name, attempt },
+        "Container step failed; it is tried again",
+      );
+      await waitOrAbort(
+        Math.min(attempt, 30) * 1000,
+        signal ?? new AbortController().signal,
+      );
+      if (isEnded()) throw error;
+    }
+  }
 }
 
 /** How often a container step's activity heartbeats while its call is open. */
@@ -1397,28 +1487,35 @@ async function whileBeating<T>(
  * Maps to the gRPC ExecuteContainerRun RPC on the Rust AegisRuntime service.
  * Retry logic is handled inside the Rust use case (RunContainerStepUseCase);
  * max_attempts controls how many times the orchestrator retries before surfacing failure.
+ * With `own_time_ends_at` the tries are made here (`executeWithin`).
  * A step refused before any container fails with the orchestrator's sentence
  * and is not asked again. Its answer weighs at most `most_answered`, for it
- * goes into the run's history.
+ * goes into the run's history. `own_time_ends_at`, in ms, is given when the
+ * activity may last longer than the step's own time: no try starts after it.
  */
 export async function executeContainerRunActivity({
   most_answered,
+  own_time_ends_at,
   ...params
 }: ExecuteContainerRunRequest & {
   most_answered?: number;
+  own_time_ends_at?: number;
 }): Promise<ExecuteContainerRunResponse> {
   logger.info(
     { state_name: params.state_name, image: params.image },
     "Executing container run activity",
   );
+  startsWithin(own_time_ends_at);
 
   try {
     const response = await whileBeating((signal) =>
-      aegisRuntimeClient.executeContainerRun(
-        params,
-        containerStepCall(),
-        signal,
-      ),
+      own_time_ends_at === undefined
+        ? aegisRuntimeClient.executeContainerRun(
+            params,
+            containerStepCall(),
+            signal,
+          )
+        : executeWithin(own_time_ends_at, params, signal),
     );
     logger.info(
       {
@@ -1434,7 +1531,7 @@ export async function executeContainerRunActivity({
       { error, state_name: params.state_name },
       "Container run activity failed",
     );
-    throw refusalOf(error, "ContainerStepRefused");
+    throw stepFailure(error, own_time_ends_at);
   }
 }
 
@@ -1446,6 +1543,10 @@ export async function executeContainerRunActivity({
  *   - all_succeed  — every step must exit with code 0; any non-zero exit throws
  *   - any_succeed  — at least one step must exit with code 0; all-failed throws
  *   - best_effort  — always resolves; per-step failures are surfaced in the output
+ *
+ * With `own_time_ends_at`, as for a single step, a step that failed or was
+ * refused after it fails the activity whatever the strategy: its state's bound
+ * was over. A cancellation stays one.
  */
 export async function executeParallelContainerRunActivity(params: {
   execution_id: string;
@@ -1457,6 +1558,7 @@ export async function executeParallelContainerRunActivity(params: {
   tenant_id?: string;
   /** The most the steps' answer may weigh, all of them together. */
   most_answered?: number;
+  own_time_ends_at?: number;
 }): Promise<{
   results: Array<{
     name: string;
@@ -1479,6 +1581,9 @@ export async function executeParallelContainerRunActivity(params: {
     "Executing parallel container run activity",
   );
 
+  startsWithin(params.own_time_ends_at);
+  let late: unknown;
+
   // The steps of one state share its call; the core tells them by name.
   const call = containerStepCall();
   const settled = await whileBeating((signal) =>
@@ -1494,7 +1599,7 @@ export async function executeParallelContainerRunActivity(params: {
           env: step.env,
           workdir: step.workdir,
           volumes: step.volumes,
-          resources: step.resources,
+          resources: resourcesUntil(step.resources, params.own_time_ends_at),
           registry_credentials: step.registry_credentials,
           shell: step.shell ?? false,
           max_attempts: 1,
@@ -1510,15 +1615,25 @@ export async function executeParallelContainerRunActivity(params: {
           run_as_user: step.run_as_user,
           read_only_root_filesystem: step.read_only_root_filesystem ?? false,
         };
-        const response = await aegisRuntimeClient.executeContainerRun(
-          request,
-          call,
-          signal,
-        );
-        return { name: step.name, ...response };
+        try {
+          const response = await aegisRuntimeClient.executeContainerRun(
+            request,
+            call,
+            signal,
+          );
+          return { name: step.name, ...response };
+        } catch (error) {
+          const isCancelled =
+            signal?.aborted || error instanceof CancelledFailure;
+          if (!isCancelled && isOver(params.own_time_ends_at)) {
+            late ??= stepFailure(error, params.own_time_ends_at);
+          }
+          throw error;
+        }
       }),
     ),
   );
+  if (late) throw late;
 
   const results = settled.map((r, i) => {
     if (r.status === "fulfilled") {

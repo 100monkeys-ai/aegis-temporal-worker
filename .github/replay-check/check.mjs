@@ -103,6 +103,15 @@ const CASES = {
     made: "executeParallelContainerRunActivity",
     step: containers,
   },
+  // The state may last longer than its bound for these.
+  "cache-and-artifacts": {
+    made: "executeContainerRunActivity",
+    step: {
+      ...container,
+      cache: { key: "cache-1", paths: ["/cache"] },
+      artifacts: { name: "report", paths: ["/report"] },
+    },
+  },
   // Steps that run side by side, before its first gate and again after it, so
   // the new image both repeats the old one's order and makes its own.
   "side-by-side": {
