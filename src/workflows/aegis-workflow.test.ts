@@ -2341,6 +2341,151 @@ describe("aegis_workflow container orchestration behavior", () => {
     expect(result.final_state).toBe("NOTIFY");
   });
 
+  // A child that ends with an error answers nothing: Temporal throws where the
+  // state waits for it. Its failure is the state's all the same (ADR-065 D5).
+  const childThrows = () => {
+    groupMocks.executeChild.mockReset();
+    groupMocks.executeChild.mockRejectedValue(
+      new Error("Child Workflow execution failed", {
+        cause: new Error("the child was refused"),
+      }),
+    );
+  };
+
+  it("takes the on_failure transition of a subworkflow that ended with an error", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      callsAChild([{ condition: "on_failure", target: "NOTIFY" }]),
+    );
+    childThrows();
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("completed");
+    expect(result.final_state).toBe("NOTIFY");
+    // The result key says how this child ended, never an earlier one's answer.
+    const failed = {
+      status: "failed",
+      error: "the subworkflow 'wf-child' failed: the child was refused",
+    };
+    expect(result.blackboard?.CHILD_result).toEqual(failed);
+    expect(result.blackboard?.CHILD).toEqual(failed);
+    expect(activityMocks.publishEventActivity).toHaveBeenCalledWith(
+      expect.objectContaining({ event_type: "SubworkflowFailed" }),
+    );
+    expect(activityMocks.publishEventActivity).not.toHaveBeenCalledWith(
+      expect.objectContaining({ event_type: "WorkflowExecutionFailed" }),
+    );
+  });
+
+  it("ends the run failed when no transition takes a subworkflow's error", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(callsAChild([]));
+    childThrows();
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("failed");
+    expect(result.final_state).toBe("CHILD");
+    expect(result.error).toContain(
+      "state 'CHILD' failed and no transition took its failure",
+    );
+    expect(result.error).toContain("the child was refused");
+  });
+
+  // An older worker ended the run here, and its history holds that end.
+  it("ends the run as an older worker did on a subworkflow's error", async () => {
+    patchModel.passedBefore.add("subworkflow-error-taken:CHILD:1");
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      callsAChild([{ condition: "on_failure", target: "NOTIFY" }]),
+    );
+    childThrows();
+
+    try {
+      const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+      expect(result.status).toBe("failed");
+      expect(result.final_state).toBe("CHILD");
+      expect(result.error).toBe("the child was refused");
+    } finally {
+      patchModel.passedBefore.clear();
+    }
+  });
+
+  // A child nobody waits for has done its state's work once it is started
+  // (ADR-065 D2).
+  describe("a child the run does not wait for", () => {
+    const startsAChild = () => {
+      const definition = callsAChild([
+        { condition: "on_success", target: "NOTIFY" },
+      ]);
+      (definition.states.CHILD as any).subworkflow_mode = "fire_and_forget";
+      activityMocks.fetchWorkflowDefinition.mockResolvedValue(definition);
+      groupMocks.startChild.mockReset();
+      groupMocks.startChild.mockResolvedValue(undefined);
+    };
+
+    it("takes the state's on_success transition once it is started", async () => {
+      startsAChild();
+
+      const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+      expect(groupMocks.startChild).toHaveBeenCalledTimes(1);
+      expect(result.status).toBe("completed");
+      expect(result.final_state).toBe("NOTIFY");
+      expect(result.blackboard?.CHILD).toEqual({
+        status: "success",
+        child_execution_id: "child-1",
+        mode: "fire_and_forget",
+      });
+    });
+
+    // On an older worker the run ended here, and its history holds that end.
+    it("ends the run where an older worker ended it", async () => {
+      patchModel.passedBefore.add("subworkflow-started:CHILD:1");
+      startsAChild();
+
+      try {
+        const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+        expect(result.status).toBe("completed");
+        expect(result.blackboard).not.toHaveProperty("NOTIFY");
+      } finally {
+        patchModel.passedBefore.clear();
+      }
+    });
+  });
+
+  it("writes a subworkflow's answer under its result key and nowhere else", async () => {
+    const answer = {
+      status: "completed",
+      final_output: { verdict: "good" },
+      blackboard: { only_the_childs: true },
+    };
+    const definition = callsAChild([]);
+    (definition.states.CHILD as any).subworkflow_result_key = "child_output";
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(definition);
+    groupMocks.executeChild.mockReset();
+    groupMocks.executeChild.mockResolvedValue(answer);
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("completed");
+    expect(result.blackboard?.child_output).toEqual(answer);
+    expect(result.blackboard).not.toHaveProperty("only_the_childs");
+    expect(result.blackboard).not.toHaveProperty("final_output");
+    expect(
+      activityMocks.publishEventActivity.mock.calls.map(
+        ([event]) => event.event_type,
+      ),
+    ).toEqual([
+      "WorkflowExecutionStarted",
+      "WorkflowStateEntered",
+      "SubworkflowTriggered",
+      "SubworkflowCompleted",
+      "WorkflowStateExited",
+      "WorkflowExecutionCompleted",
+    ]);
+  });
+
   it("ends the run completed when its blocking subworkflow completes", async () => {
     activityMocks.fetchWorkflowDefinition.mockResolvedValue(callsAChild([]));
     groupMocks.executeChild.mockReset();

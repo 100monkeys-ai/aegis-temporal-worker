@@ -3292,7 +3292,23 @@ async function executeState(
             error: errMsg,
             parent_execution_id: executionId,
           });
-          throw error;
+          // A cancel of this run, or its state's bound, ends the state as it
+          // ends any other. A child that ended by itself, cancelled or not,
+          // failed this state, whose transitions take that (ADR-065 D5). A
+          // visit an older worker ended the run on is repeated as it was.
+          if (
+            CancellationScope.current().consideredCancelled ||
+            !visitTakes("subworkflow-error-taken", stateName, visit)
+          ) {
+            throw error;
+          }
+          const failed = {
+            status: "failed",
+            error: `the subworkflow '${childWorkflowId}' failed: ${innermostMessage(error)}`,
+          };
+          // Never an earlier visit's answer.
+          blackboard[resultKey] = failed;
+          return failed;
         }
 
         // Write result to parent blackboard under result_key
@@ -3343,6 +3359,11 @@ async function executeState(
         });
 
         return {
+          // The state's work is the start. An older worker said no status, so
+          // no on_success transition took such a visit; it is repeated so.
+          ...(visitTakes("subworkflow-started", stateName, visit)
+            ? { status: "success" }
+            : {}),
           child_execution_id: childExecutionId,
           mode: "fire_and_forget",
         };
