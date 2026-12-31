@@ -459,10 +459,13 @@ const orchestratorHandlers = (label: string): Handlers => ({
  * same port.
  */
 async function replaceableOrchestrator(name: string) {
-  const portA = await startServer("127.0.0.1:0", orchestratorHandlers("A"));
+  // Taken before anything is awaited: these tests run at the same time, and the
+  // last server started may by then be another test's.
+  const started = startServer("127.0.0.1:0", orchestratorHandlers("A"));
+  const serverA = servers.at(-1)!;
+  const portA = await started;
   const relay = await silenceableRelay(portA);
   names.set(name, "127.0.0.1");
-  const serverA = servers.at(-1)!;
   return {
     target: `${name}:${relay.port}`,
     replace(outageMs: number | null) {
