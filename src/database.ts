@@ -64,9 +64,7 @@ export class Database {
 
   async connect(): Promise<void> {
     try {
-      const client = await this.pool.connect();
-      await client.query("SELECT NOW()");
-      client.release();
+      await this.pool.query("SELECT NOW()");
       logger.info("Database connected successfully");
     } catch (error) {
       logger.error({ error }, "Failed to connect to database");

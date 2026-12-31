@@ -53,6 +53,15 @@ describe("Database query timeout", () => {
     expect(sockets).toHaveLength(2);
   });
 
+  it("keeps no connection of a start that failed", async () => {
+    const { Database } = await import("./database.js");
+    const database = new Database({ queryTimeoutMs: 100 });
+
+    await expect(database.connect()).rejects.toThrow(/timeout/i);
+    expect(sockets).toHaveLength(1);
+    await vi.waitFor(() => expect(sockets[0].destroyed).toBe(true));
+  });
+
   it("gives up before aegis-core stops waiting for a registration", async () => {
     const { CONNECTION_TIMEOUT_MS, QUERY_TIMEOUT_MS } =
       await import("./database.js");
