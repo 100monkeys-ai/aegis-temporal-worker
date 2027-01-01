@@ -12,6 +12,8 @@
 //   finish  the new image takes the same runs over: each gate sends its run
 //           to the step a second time and then to its end, and the whole
 //           history is replayed once more. One of them is cancelled instead.
+//           It also starts runs of its own that have a child run, and looks
+//           what becomes of the child when its run ends.
 //
 // The workflow code is the image's own. The activities are stand-ins, so no
 // container, image build or host is touched: a replay reads an activity's
@@ -214,6 +216,70 @@ const CHILD = {
   },
 };
 
+/** A child that waits at a gate until somebody ends it. */
+const WAITING_CHILD = {
+  ...CHILD,
+  workflow_id: "waiting-child",
+  name: "waiting-child",
+  initial_state: "GATE",
+  states: { GATE: { ...gate, transitions: [] } },
+};
+
+/**
+ * Runs the new image starts itself, each with a child that waits (AEGIS
+ * ADR-065, D7). The unit tests replace Temporal, so only here does a cancel
+ * travel to a child. `goesOn` has the run wait at a gate of its own after it
+ * started the child, `cancelled` has it cancelled then, and `run` and `child`
+ * are how the two stand afterwards. A run that reaches its own time limit ends
+ * COMPLETED for Temporal: its answer says that it failed.
+ */
+const PARENTS = {
+  "cancelled-waiting-for-child": {
+    mode: "blocking",
+    cancelled: true,
+    run: "CANCELLED",
+    child: "CANCELLED",
+  },
+  "cancelled-not-waiting": {
+    mode: "fire_and_forget",
+    goesOn: true,
+    cancelled: true,
+    run: "CANCELLED",
+    child: "CANCELLED",
+  },
+  "out-of-time-not-waiting": {
+    mode: "fire_and_forget",
+    goesOn: true,
+    timeout: "30s",
+    run: "COMPLETED",
+    child: "CANCELLED",
+  },
+  "ended-not-waiting": {
+    mode: "fire_and_forget",
+    run: "COMPLETED",
+    child: "RUNNING",
+  },
+};
+
+const parentOf = (name) => ({
+  ...CHILD,
+  workflow_id: name,
+  name,
+  initial_state: "START",
+  ...(PARENTS[name].timeout ? { timeout: PARENTS[name].timeout } : {}),
+  states: {
+    START: {
+      kind: "Subworkflow",
+      subworkflow_id: "waiting-child",
+      subworkflow_mode: PARENTS[name].mode,
+      transitions: PARENTS[name].goesOn
+        ? [{ condition: "always", target: "GATE" }]
+        : [],
+    },
+    ...(PARENTS[name].goesOn ? { GATE: { ...gate, transitions: [] } } : {}),
+  },
+});
+
 const definitionOf = (name) => ({
   workflow_id: name,
   tenant_id: TENANT,
@@ -241,8 +307,11 @@ const definitionOf = (name) => ({
 
 const activities = {
   publishEventActivity: async () => undefined,
-  fetchWorkflowDefinition: async (name) =>
-    name === "child" ? CHILD : definitionOf(name),
+  fetchWorkflowDefinition: async (name) => {
+    if (name === "child") return CHILD;
+    if (name === "waiting-child") return WAITING_CHILD;
+    return name in PARENTS ? parentOf(name) : definitionOf(name);
+  },
   runImageBuildActivity: async () => ({
     outcome: "built",
     image: `ghcr.io/x/app@sha256:${"a".repeat(64)}`,
@@ -355,6 +424,44 @@ const ended = (handle) =>
     return now === "RUNNING" ? undefined : now;
   });
 
+/** The id of the child run that the run has started. */
+const childOf = (handle) =>
+  until(`${handle.workflowId} to start its child`, async () => {
+    const { events } = await handle.fetchHistory();
+    const started = events.find(
+      (e) => e.childWorkflowExecutionStartedEventAttributes,
+    );
+    return started?.childWorkflowExecutionStartedEventAttributes
+      .workflowExecution.workflowId;
+  });
+
+/** Starts the run `name` of PARENTS; answers what is wrong with its end, or nothing. */
+async function endOfChild(runs, name) {
+  const expected = PARENTS[name];
+  const handle = await runs.start("aegis_workflow", {
+    taskQueue: TASK_QUEUE,
+    workflowId: id(name),
+    args: [{ workflow_id: name, input: {}, tenant_id: TENANT }],
+  });
+  const child = runs.getHandle(await childOf(handle));
+  await atGate(child, 1);
+  if (expected.cancelled) {
+    if (expected.goesOn) await atGate(handle, 1);
+    await handle.cancel();
+  }
+  const run = await ended(handle);
+  if (run !== expected.run) return `the run ended ${run}`;
+  if (expected.child === "RUNNING") {
+    await pause(3000);
+    const now = (await child.describe()).status.name;
+    if (now !== "RUNNING") return `its child ended ${now} with it`;
+    // It is then cancelled by its own id.
+    await child.cancel();
+  }
+  const end = await ended(child);
+  return end === "CANCELLED" ? undefined : `its child ended ${end}`;
+}
+
 async function withWorkers(run) {
   const native = await until("the Temporal server", () =>
     NativeConnection.connect({ address }).catch(() => undefined),
@@ -444,6 +551,16 @@ if (mode === "record") {
         }
         verdict(name, problem);
       }),
+    );
+    await Promise.all(
+      Object.keys(PARENTS).map(async (name) =>
+        verdict(
+          name,
+          await endOfChild(runs, name).catch(
+            (error) => `it stands still (${error.message})`,
+          ),
+        ),
+      ),
     );
   });
 } else {

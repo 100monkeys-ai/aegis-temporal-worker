@@ -10712,6 +10712,49 @@ describe("a Subworkflow state's child run (ADR-065)", () => {
     );
   });
 
+  // The orchestrator recorded the child when it was told of it. Nobody waits
+  // for this one, and it never told anything itself, so without a word of its
+  // parent its record would stay running.
+  it("tells that a child nobody waits for never started, when a cancel came first", async () => {
+    parentOf("fire_and_forget");
+    groupMocks.startChild.mockImplementation(async () => {
+      cancellationModel.rootCancelled = true;
+      throw cancelled();
+    });
+
+    await expect(
+      aegis_workflow({ workflow_id: "wf-1", input: {} }),
+    ).rejects.toMatchObject({ name: "CancelledFailure" });
+
+    expect(told.slice(-2)).toEqual([
+      expect.objectContaining({
+        event_type: "SubworkflowFailed",
+        child_execution_id: childTold(),
+      }),
+      expect.objectContaining({ event_type: "WorkflowExecutionCancelled" }),
+    ]);
+    expect(told.map((event) => event.temporal_sequence_number)).toEqual(
+      told.map((_, index) => index + 1),
+    );
+  });
+
+  it("tells nothing of such a child when an older worker had ended the run", async () => {
+    patchModel.passedBefore.add("subworkflow-not-started:CHILD:1");
+    parentOf("fire_and_forget");
+    groupMocks.startChild.mockImplementation(async () => {
+      cancellationModel.rootCancelled = true;
+      throw cancelled();
+    });
+
+    await expect(
+      aegis_workflow({ workflow_id: "wf-1", input: {} }),
+    ).rejects.toMatchObject({ name: "CancelledFailure" });
+
+    const types = told.map((event) => event.event_type);
+    expect(types).not.toContain("SubworkflowFailed");
+    expect(types.at(-1)).toBe("WorkflowExecutionCancelled");
+  });
+
   // An older worker sent nothing of the child from a cancelled run, and its
   // history holds no such event.
   it("tells only its own end when the child is an older worker's", async () => {

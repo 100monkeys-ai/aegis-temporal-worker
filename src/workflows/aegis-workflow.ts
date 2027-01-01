@@ -3394,16 +3394,32 @@ async function executeState(
           security_context_name: securityContextName,
           tenant_id: blackboard.tenant_id as string | undefined,
         };
-        const wait = room.ask(child, nextTask);
-        if (wait) await wait;
-        await workflow.startChild("aegis_workflow", {
-          args: [child],
-          workflowId: childRunId,
-          // It outlives this run's own end (ADR-065); a cancel that reaches
-          // this run while it runs reaches the child as well.
-          parentClosePolicy: "ABANDON",
-          cancellationType: "WAIT_CANCELLATION_COMPLETED",
-        });
+        try {
+          const wait = room.ask(child, nextTask);
+          if (wait) await wait;
+          await workflow.startChild("aegis_workflow", {
+            args: [child],
+            workflowId: childRunId,
+            // It outlives this run's own end (ADR-065); a cancel that reaches
+            // this run while it runs reaches the child as well.
+            parentClosePolicy: "ABANDON",
+            cancellationType: "WAIT_CANCELLATION_COMPLETED",
+          });
+        } catch (error) {
+          // The child never started, most often because a cancel came first.
+          // The orchestrator has it on record since it was told of it, and
+          // ends that record by this. An older worker sent nothing here.
+          if (visitTakes("subworkflow-not-started", stateName, visit)) {
+            await CancellationScope.nonCancellable(() =>
+              emit("SubworkflowFailed", {
+                child_execution_id: childExecutionId,
+                error: innermostMessage(error),
+                parent_execution_id: executionId,
+              }),
+            );
+          }
+          throw error;
+        }
 
         return {
           // The state's work is the start. An older worker said no status, so
