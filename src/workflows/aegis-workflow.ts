@@ -3256,14 +3256,42 @@ async function executeState(
       }
 
       const childExecutionId = uuid4();
+      // A run's id is its Temporal workflow id: its events, its cancel and
+      // its signals all name it by that (aegis-architecture ITEM-448). A
+      // visit made on an older worker keeps the id its history holds.
+      const ownRunId = visitTakes("child-run-id", stateName, visit);
+      const childRunId = ownRunId
+        ? childExecutionId
+        : `${childWorkflowId}-${childExecutionId}`;
 
-      await emit("SubworkflowTriggered", {
-        child_execution_id: childExecutionId,
-        child_workflow_id: childWorkflowId,
-        mode: childMode,
-        parent_state_name: stateName,
-        parent_execution_id: executionId,
-      });
+      try {
+        await emit("SubworkflowTriggered", {
+          child_execution_id: childExecutionId,
+          child_workflow_id: childWorkflowId,
+          mode: childMode,
+          parent_state_name: stateName,
+          parent_execution_id: executionId,
+        });
+      } catch (error) {
+        // The orchestrator records the child when it is told of it, and
+        // refuses one that this run may not start, such as one nested too
+        // deep. That child failed this state, whose transitions take it. A
+        // visit an older worker ended the run on is repeated as it was.
+        if (
+          CancellationScope.current().consideredCancelled ||
+          !visitTakes("subworkflow-refusal-taken", stateName, visit)
+        ) {
+          throw error;
+        }
+        const refused = {
+          status: "failed",
+          error: `the subworkflow '${childWorkflowId}' was not started: ${innermostMessage(error)}`,
+        };
+        // Never an earlier visit's answer. Only a child that is waited for
+        // has a result.
+        if (childMode === "blocking") blackboard[resultKey] = refused;
+        return refused;
+      }
 
       if (childMode === "blocking") {
         // Use Temporal executeChild — blocks until child completes
@@ -3283,15 +3311,25 @@ async function executeState(
           if (wait) await wait;
           childResult = await workflow.executeChild("aegis_workflow", {
             args: [child],
-            workflowId: `${childWorkflowId}-${childExecutionId}`,
+            workflowId: childRunId,
+            // Whatever ends this run ends the child it waits for, and the
+            // child tells its own end.
+            parentClosePolicy: "REQUEST_CANCEL",
+            cancellationType: "WAIT_CANCELLATION_COMPLETED",
           });
         } catch (error) {
           const errMsg = error instanceof Error ? error.message : String(error);
-          await emit("SubworkflowFailed", {
-            child_execution_id: childExecutionId,
-            error: errMsg,
-            parent_execution_id: executionId,
-          });
+          const tellFailed = () =>
+            emit("SubworkflowFailed", {
+              child_execution_id: childExecutionId,
+              error: errMsg,
+              parent_execution_id: executionId,
+            });
+          // Told of a cancelled run too, whose own end is told after it; an
+          // older worker sent nothing here then.
+          await (ownRunId
+            ? CancellationScope.nonCancellable(tellFailed)
+            : tellFailed());
           // A cancel of this run, or its state's bound, ends the state as it
           // ends any other. A child that ended by itself, cancelled or not,
           // failed this state, whose transitions take that (ADR-065 D5). A
@@ -3355,7 +3393,11 @@ async function executeState(
         if (wait) await wait;
         await workflow.startChild("aegis_workflow", {
           args: [child],
-          workflowId: `${childWorkflowId}-${childExecutionId}`,
+          workflowId: childRunId,
+          // It outlives this run's own end (ADR-065); a cancel that reaches
+          // this run while it runs reaches the child as well.
+          parentClosePolicy: "ABANDON",
+          cancellationType: "WAIT_CANCELLATION_COMPLETED",
         });
 
         return {

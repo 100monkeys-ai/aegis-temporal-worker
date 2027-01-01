@@ -10444,6 +10444,237 @@ describe("aegis_workflow concurrency groups (AEGIS ADR-050, Update of 2026-12-19
 // destruction ran inside the run's own scope, so a cancelled run's request
 // was refused and the volume waited out its one-hour TTL; a run that ended
 // before its steps (superseded while waiting for its group) never asked.
+// aegis-architecture ITEM-448: a run is its Temporal workflow id, so a child
+// started under any other id tells its events for a run nobody recorded.
+describe("a Subworkflow state's child run (ADR-065)", () => {
+  /** The events told, with their place in the run's order. */
+  let told: Array<{
+    event_type: string;
+    temporal_sequence_number: number;
+    child_execution_id?: string;
+  }> = [];
+
+  const cancelled = () =>
+    Object.assign(new Error("Workflow cancelled"), {
+      name: "CancelledFailure",
+    });
+
+  const parentOf = (
+    mode?: "blocking" | "fire_and_forget",
+    transitions: unknown[] = [],
+  ) =>
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          CHILD: {
+            kind: "Subworkflow",
+            subworkflow_id: "child-workflow",
+            subworkflow_mode: mode,
+            transitions,
+          },
+          NOTIFY: {
+            kind: "Action",
+            action: "update_blackboard",
+            args: { note: "the child was not started" },
+            transitions: [],
+          },
+        } as any,
+        "CHILD",
+      ),
+    );
+
+  const childTold = () =>
+    told.find((event) => event.event_type === "SubworkflowTriggered")
+      ?.child_execution_id;
+
+  /** The orchestrator refuses the child when it is told of it. */
+  const refusesTheChild = () =>
+    activityMocks.publishEventActivity.mockImplementation(
+      async (event: (typeof told)[number]) => {
+        if (event.event_type === "SubworkflowTriggered") {
+          throw new Error("Sub-workflows run at most 3 deep");
+        }
+        told.push(event);
+      },
+    );
+
+  beforeEach(() => {
+    for (const fn of Object.values(activityMocks)) fn.mockReset();
+    groupMocks.startChild.mockReset();
+    groupMocks.executeChild.mockReset();
+    groupMocks.executeChild.mockResolvedValue({ status: "completed" });
+    cancellationModel.rootCancelled = false;
+    cancellationModel.nonCancellableDepth = 0;
+    told = [];
+    activityMocks.publishEventActivity.mockImplementation(
+      async (event: (typeof told)[number]) => {
+        if (
+          cancellationModel.rootCancelled &&
+          cancellationModel.nonCancellableDepth === 0
+        ) {
+          throw cancelled();
+        }
+        told.push(event);
+      },
+    );
+  });
+
+  afterEach(() => {
+    cancellationModel.rootCancelled = false;
+    patchModel.passedBefore.clear();
+  });
+
+  it("starts a child it waits for under the id it told, and passes its own end on", async () => {
+    parentOf("blocking");
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("completed");
+    expect(childTold()).toBeTruthy();
+    expect(groupMocks.executeChild).toHaveBeenCalledWith(
+      "aegis_workflow",
+      expect.objectContaining({
+        workflowId: childTold(),
+        parentClosePolicy: "REQUEST_CANCEL",
+        cancellationType: "WAIT_CANCELLATION_COMPLETED",
+      }),
+    );
+  });
+
+  it("starts a child it does not wait for under the id it told, and lets it outlive the run", async () => {
+    parentOf("fire_and_forget");
+
+    await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(childTold()).toBeTruthy();
+    expect(groupMocks.startChild).toHaveBeenCalledWith(
+      "aegis_workflow",
+      expect.objectContaining({
+        workflowId: childTold(),
+        parentClosePolicy: "ABANDON",
+        cancellationType: "WAIT_CANCELLATION_COMPLETED",
+      }),
+    );
+  });
+
+  // Temporal compares a child's id on replay: a visit made on an older worker
+  // keeps the id its history holds.
+  it.each([
+    ["blocking" as const, groupMocks.executeChild],
+    ["fire_and_forget" as const, groupMocks.startChild],
+  ])(
+    "replays a %s child of an older worker under its old id",
+    async (mode, start) => {
+      patchModel.passedBefore.add("child-run-id:CHILD:1");
+      parentOf(mode);
+
+      await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+      expect(start).toHaveBeenCalledWith(
+        "aegis_workflow",
+        expect.objectContaining({
+          workflowId: `child-workflow-${childTold()}`,
+        }),
+      );
+    },
+  );
+
+  it("starts no child the orchestrator refused, and says why", async () => {
+    parentOf("blocking");
+    refusesTheChild();
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(groupMocks.executeChild).not.toHaveBeenCalled();
+    expect(result.status).toBe("failed");
+    expect(result.error).toContain("at most 3 deep");
+  });
+
+  // A child that may not start failed its state as one that ran and failed
+  // does: the state's transitions take it (ADR-065 D5).
+  it.each(["blocking" as const, "fire_and_forget" as const])(
+    "takes the on_failure transition when a %s child is refused",
+    async (mode) => {
+      parentOf(mode, [
+        { condition: "on_failure", target: "NOTIFY" },
+        { condition: "on_success", target: "CHILD" },
+      ]);
+      refusesTheChild();
+
+      const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+      expect(groupMocks.executeChild).not.toHaveBeenCalled();
+      expect(groupMocks.startChild).not.toHaveBeenCalled();
+      expect(result.status).toBe("completed");
+      expect(result.final_state).toBe("NOTIFY");
+      const failed = {
+        status: "failed",
+        error:
+          "the subworkflow 'child-workflow' was not started: Sub-workflows run at most 3 deep",
+      };
+      expect(result.blackboard?.CHILD).toEqual(failed);
+      // Only a child that is waited for has a result.
+      expect(result.blackboard?.CHILD_result).toEqual(
+        mode === "blocking" ? failed : undefined,
+      );
+    },
+  );
+
+  // An older worker ended the run here, and its history holds that end.
+  it("ends the run as an older worker did when a child is refused", async () => {
+    patchModel.passedBefore.add("subworkflow-refusal-taken:CHILD:1");
+    parentOf("blocking", [{ condition: "on_failure", target: "NOTIFY" }]);
+    refusesTheChild();
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("failed");
+    expect(result.final_state).toBe("CHILD");
+    expect(result.error).toBe("Sub-workflows run at most 3 deep");
+  });
+
+  // The orchestrator takes a run's events in order: one that a cancelled run
+  // counted and never sent would hold back the event that ends its record.
+  it("tells the child's end and its own, in order, when it is cancelled", async () => {
+    parentOf("blocking");
+    groupMocks.executeChild.mockImplementation(async () => {
+      cancellationModel.rootCancelled = true;
+      throw cancelled();
+    });
+
+    await expect(
+      aegis_workflow({ workflow_id: "wf-1", input: {} }),
+    ).rejects.toMatchObject({ name: "CancelledFailure" });
+
+    expect(told.map((event) => event.event_type).slice(-2)).toEqual([
+      "SubworkflowFailed",
+      "WorkflowExecutionCancelled",
+    ]);
+    expect(told.map((event) => event.temporal_sequence_number)).toEqual(
+      told.map((_, index) => index + 1),
+    );
+  });
+
+  // An older worker sent nothing of the child from a cancelled run, and its
+  // history holds no such event.
+  it("tells only its own end when the child is an older worker's", async () => {
+    patchModel.passedBefore.add("child-run-id:CHILD:1");
+    parentOf("blocking");
+    groupMocks.executeChild.mockImplementation(async () => {
+      cancellationModel.rootCancelled = true;
+      throw cancelled();
+    });
+
+    await expect(
+      aegis_workflow({ workflow_id: "wf-1", input: {} }),
+    ).rejects.toMatchObject({ name: "CancelledFailure" });
+
+    const types = told.map((event) => event.event_type);
+    expect(types).not.toContain("SubworkflowFailed");
+    expect(types.at(-1)).toBe("WorkflowExecutionCancelled");
+  });
+});
+
 describe("the ephemeral workspace of a cancelled run is destroyed (ADR-087 D4)", () => {
   const noticeHandler = () =>
     vi
