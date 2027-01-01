@@ -7153,7 +7153,7 @@ describe("an Action state runs the workflow's own operation", () => {
 
   it("a host action refused for placement is placed again, and the next attempt's answer is the state's (ADR-157 D6)", async () => {
     terminalActivityMocks.runHostActionActivity
-      .mockResolvedValueOnce(placementRefused("nuclear-vm-1"))
+      .mockResolvedValueOnce(placementRefused("fleet-node-1"))
       .mockResolvedValueOnce(applied);
     activityMocks.fetchWorkflowDefinition.mockResolvedValue(applyDefinition());
     sleepMock.mockClear();
@@ -7190,7 +7190,7 @@ describe("an Action state runs the workflow's own operation", () => {
 
   it("a host action refused for placement on every attempt fails its state with the D6 reason", async () => {
     terminalActivityMocks.runHostActionActivity.mockResolvedValue(
-      placementRefused("nuclear-vm-1"),
+      placementRefused("fleet-node-1"),
     );
     activityMocks.fetchWorkflowDefinition.mockResolvedValue(applyDefinition());
 
@@ -7207,7 +7207,7 @@ describe("an Action state runs the workflow's own operation", () => {
     const outcome = String(result.blackboard?.outcome);
     expect(outcome).toContain("6 attempts");
     expect(outcome).toContain("no worker off its targets");
-    expect(outcome).toContain("nuclear-vm-1");
+    expect(outcome).toContain("fleet-node-1");
   });
 
   it("a gated host action's approval is waited for by its own activity, and the outcome is the state's", async () => {
