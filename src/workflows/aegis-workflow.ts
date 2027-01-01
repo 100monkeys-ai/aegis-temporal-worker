@@ -1637,6 +1637,9 @@ async function runAegisWorkflow(
   // Asked once here too: a run an older worker began ends as it would have
   // ended there, with its output unchecked.
   const checksOutput = workflow.patched("checked-final-output");
+  // And here: a run begun before a run without a template had a final output
+  // ends without one, whether its worker checked outputs or not.
+  const givesLastOutput = workflow.patched("last-output-as-final");
   const emit = async (eventType: string, extra: any = {}) => {
     // The orchestrator takes a run's events in the order of their numbers and
     // refuses one that is ahead. So a cancelled scope, whose event would never
@@ -2356,6 +2359,8 @@ async function runAegisWorkflow(
         blackboard,
       };
     }
+  } else if (givesLastOutput) {
+    finalOutput = effectiveOutput(end?.output);
   }
   await emit("WorkflowExecutionCompleted", {
     final_blackboard: blackboard,
@@ -3765,6 +3770,18 @@ function readDeclaredOutput(name: string, type: string, text: string): unknown {
     );
   }
   return value;
+}
+
+/**
+ * What a state gives as its output, from the result it left on the
+ * blackboard: its `output`, which its output handler's answer has replaced
+ * (AEGIS ADR-103), a subworkflow's own final output, or the whole result of a
+ * state that has neither.
+ */
+function effectiveOutput(result: any): unknown {
+  if (result === null || typeof result !== "object") return result;
+  if (result.final_output !== undefined) return result.final_output;
+  return "output" in result ? result.output : result;
 }
 
 /**

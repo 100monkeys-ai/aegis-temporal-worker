@@ -3756,7 +3756,57 @@ describe("output template evaluation", () => {
     expect(JSON.stringify(result.final_output?.report)).toBe(stdout);
   });
 
-  it("returns undefined final_output when no output_template is defined", async () => {
+  // Temporal replays a run on the worker that takes it over. A run begun
+  // before this end was there, on a worker that already checks an output or on
+  // one that does not, goes on to the end it would have had.
+  it.each([
+    ["checks outputs", ["last-output-as-final"]],
+    [
+      "does not check outputs",
+      ["checked-final-output", "last-output-as-final"],
+    ],
+  ])(
+    "gives no final_output without a template to a run begun on a worker that %s",
+    async (_, marks) => {
+      for (const mark of marks) patchModel.passedBefore.add(mark);
+      try {
+        const result = await runPrinting("ok");
+
+        expect(result.status).toBe("completed");
+        expect(result.final_output).toBeUndefined();
+      } finally {
+        patchModel.passedBefore.clear();
+      }
+    },
+  );
+
+  it("gives an agent's own output when no output_template is defined", async () => {
+    activityMocks.fetchWorkflowDefinition.mockResolvedValue(
+      baseDefinition(
+        {
+          WRITE: {
+            kind: "Agent",
+            agent: "writer",
+            input: "Write.",
+            transitions: [],
+          },
+        },
+        "WRITE",
+      ),
+    );
+    activityMocks.executeAgentActivity.mockResolvedValue({
+      status: "completed",
+      output: "Written.",
+      execution_id: "execution-1",
+    });
+
+    const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
+
+    expect(result.status).toBe("completed");
+    expect(result.final_output).toBe("Written.");
+  });
+
+  it("gives the last state's output when no output_template is defined", async () => {
     activityMocks.fetchWorkflowDefinition.mockResolvedValue(
       baseDefinition({
         BUILD: {
@@ -3779,7 +3829,14 @@ describe("output template evaluation", () => {
     const result = await aegis_workflow({ workflow_id: "wf-1", input: {} });
 
     expect(result.status).toBe("completed");
-    expect(result.final_output).toBeUndefined();
+    expect(result.final_output).toEqual(result.output.output);
+    expect(result.final_output?.stdout).toBe("ok");
+    expect(activityMocks.publishEventActivity).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event_type: "WorkflowExecutionCompleted",
+        final_output: expect.objectContaining({ stdout: "ok" }),
+      }),
+    );
   });
 
   // A template over a limit is no error the run goes on with.
