@@ -341,16 +341,30 @@ describe("aegis_workflow container orchestration behavior", () => {
       expect(exited?.output.stdout).toMatch(/deploy out ended\n$/);
     });
 
-    it("an event carries a step's output once", async () => {
+    // A step's result goes with an event with its output in one place. The
+    // run's last event has a `final_output` beside the blackboard, which
+    // without an output_template is the last state's output (ITEM-42, DEC-15
+    // clause 4): the run's own, as a template's rendering of it would be.
+    it("an event carries a step's output once, and the run's last event its final_output beside", async () => {
       activityMocks.executeContainerRunActivity.mockResolvedValue(
         printed("test", 10, 10),
       );
       const result = await run({ TEST: step("test") }, "TEST");
 
       for (const event of events) {
-        const times = JSON.stringify(event).split("test out ended").length - 1;
+        const steps = { ...event, final_output: undefined };
+        const times = JSON.stringify(steps).split("test out ended").length - 1;
         expect(times).toBeLessThanOrEqual(1);
       }
+      const ended = events.at(-1);
+      expect(ended?.event_type).toBe("WorkflowExecutionCompleted");
+      expect(ended?.final_blackboard.TEST.stdout).toMatch(/test out ended\n$/);
+      expect(ended?.final_output.stdout).toBe(
+        ended?.final_blackboard.TEST.stdout,
+      );
+      expect(ended?.final_output.stderr).toBe(
+        ended?.final_blackboard.TEST.stderr,
+      );
       // Templates of a parent run read either place.
       expect(result.output.stdout).toBe(result.output.output.stdout);
     });
