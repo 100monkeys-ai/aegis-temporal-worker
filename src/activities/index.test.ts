@@ -865,12 +865,13 @@ describe("executeContainerRunActivity", () => {
         own_time_ends_at: NOW + 300_000,
       });
 
-      // The orchestrator is not told of the end itself.
       expect(executeContainerRunMock.mock.calls[0][0]).toEqual({
         ...step,
         resources: { memory: "1Gi", timeout: sent },
         max_attempts: 1,
       });
+      // The end itself goes beside the request.
+      expect(executeContainerRunMock.mock.calls[0][3]).toBe(NOW + 300_000);
     });
 
     it("makes a step's tries itself, and none after it", async () => {
@@ -1018,6 +1019,10 @@ describe("executeContainerRunActivity", () => {
       expect(
         executeContainerRunMock.mock.calls.map((c) => c[0].resources.timeout),
       ).toEqual(["300s", "300s"]);
+      expect(executeContainerRunMock.mock.calls.map((c) => c[3])).toEqual([
+        NOW + 300_000,
+        NOW + 300_000,
+      ]);
     });
 
     it("does not try a step again that failed after it", async () => {

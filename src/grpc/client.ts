@@ -887,13 +887,16 @@ class AegisRuntimeClient {
    * Execute a deterministic container step without an LLM loop (ADR-050).
    * The worker's service account acts in the run's tenant, named by
    * `x-tenant-id` and by the request's `tenant_id`. `call` names what the
-   * step is sent for, the same when it is sent again.
+   * step is sent for, the same when it is sent again. `endsAt`, in ms, is when
+   * the step's own time ends: the core starts no container after it and stops
+   * one that still runs. It is told what is left, since its clock may differ.
    */
   async executeContainerRun(
     request: ExecuteContainerRunRequest,
     call?: string,
     /** Aborting drops the call, and the core removes the step's container. */
     signal?: AbortSignal,
+    endsAt?: number,
   ): Promise<ExecuteContainerRunResponse> {
     const token = await getServiceToken();
     const meta = new grpc.Metadata();
@@ -911,6 +914,10 @@ class AegisRuntimeClient {
       resources: request.resources && { ...limits, cpu_millicores: cpu },
     };
     await this.waitForChannel("ExecuteContainerRun");
+    if (endsAt !== undefined) {
+      const left = Math.max(0, Math.floor(endsAt - Date.now()));
+      meta.add("x-aegis-step-ends-in-ms", String(left));
+    }
     return new Promise((resolve, reject) => {
       const drop = () => open?.cancel();
       const open: grpc.ClientUnaryCall | undefined =

@@ -1018,6 +1018,28 @@ describe("AegisRuntimeClient.executeContainerRun", () => {
       ["authorization", "Bearer test-token"],
       ["x-aegis-step-call", "run-1/7"],
     ]);
+
+    // What is left of the step's own time, where the caller names its end.
+    const now = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+    try {
+      for (const endsAt of [1_090_000, 999_000]) {
+        await aegisRuntimeClient.executeContainerRun(
+          step,
+          undefined,
+          undefined,
+          endsAt,
+        );
+      }
+    } finally {
+      now.mockRestore();
+    }
+    const left = executeContainerRunMock.mock.calls
+      .slice(2)
+      .map(([, sent]) => sent.entries.at(-1));
+    expect(left).toEqual([
+      ["x-aegis-step-ends-in-ms", "90000"],
+      ["x-aegis-step-ends-in-ms", "0"],
+    ]);
   });
 });
 

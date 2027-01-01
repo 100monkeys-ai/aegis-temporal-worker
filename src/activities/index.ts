@@ -1414,8 +1414,9 @@ function startsWithin(ownTimeEndsAt: number | undefined): void {
 
 /**
  * Runs a container step whose own time ends at `endsAt`. The tries are made
- * here and not by the orchestrator, which knows of no end: it is asked for one
- * at a time, with what is left as its limit, and for none after the end. They
+ * here and not by the orchestrator: it is asked for one at a time, with what
+ * is left as its limit, and for none after the end. It is told the end too,
+ * for what it does before the container starts is part of that time. They
  * are otherwise as the orchestrator makes them: a step that ended, with
  * whatever exit code, or was refused is not tried again, and the wait before
  * the next try grows by a second each time, to 30 at most.
@@ -1440,6 +1441,7 @@ async function executeWithin(
         },
         containerStepCall(),
         signal,
+        endsAt,
       );
       return attempt === 1 ? response : { ...response, attempts: attempt };
     } catch (error) {
@@ -1678,6 +1680,7 @@ export async function executeParallelContainerRunActivity(params: {
           request,
           call,
           ends,
+          params.own_time_ends_at,
         );
         if (response.exit_code !== 0) failed(step.name);
         return { name: step.name, ...response };
