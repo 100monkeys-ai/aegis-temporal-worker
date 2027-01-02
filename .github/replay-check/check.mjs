@@ -57,7 +57,9 @@ const containers = {
     command: ["true"],
   })),
 };
-const gate = { kind: "Human", prompt: "Again?", timeout: "3600s" };
+// A day: on Carbon a run waits here from one pipeline step to the next, and a
+// step may wait hours for a server with room.
+const gate = { kind: "Human", prompt: "Again?", timeout: "86400s" };
 /** A step whose template is longer than the 256 KiB a template may have. */
 const longTemplate = {
   ...container,

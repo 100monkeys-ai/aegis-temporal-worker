@@ -18,7 +18,8 @@
 //   no workflow has;
 // - a literal image is not pulled from ghcr.io/100monkeys-ai/, or a Node
 //   image is neither the Dockerfile's (one Node line, .nvmrc) nor the full
-//   image of that line, which TEST needs for openssl;
+//   image of that line, which TEST needs for openssl and REPLAY_PREPARE for
+//   curl;
 // - a pipeline asks for plain http, which no run gets.
 //
 // It reads YAML line by line, as src/node-version.test.ts does, so it needs
@@ -45,7 +46,7 @@ const JOBS = {
     "lint-and-build": [CI, "LINT_AND_BUILD"],
     test: [CI, "TEST"],
     image: [CI, "IMAGE"],
-    replay: "replays runs of the image GitHub deployed, before GitHub publishes the next one: stays on GitHub until the cutover (ADR-0229 D2)",
+    replay: [CI, "REPLAY_PREPARE", "REPLAY_RECORD_LIVE", "REPLAY_RECORD_BEFORE", "REPLAY"],
   },
   "security.yml": {
     "npm-audit": [SECURITY, "NPM_AUDIT"],
@@ -72,7 +73,8 @@ const TRIGGERS = {
 
 const pipeline = (name) => `.carbon/pipelines/${name}.yaml`;
 
-// The full image of the Dockerfile's Node line, for TEST alone: it has openssl.
+// The full image of the Dockerfile's Node line: it has openssl, for TEST, and
+// curl, for REPLAY_PREPARE.
 const NODE_WITH_OPENSSL =
   "ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/node@sha256:2eff7bfe375e165896a9398f15ec98647a1882909c9fb31fca16dd3e1dfe3624";
 
@@ -189,6 +191,43 @@ test(`${CI}: of every two steps, one waits for the other`, () => {
   };
   const waited = states(CI).map((state) => before(state).size);
   assert.deepEqual(waited.sort((a, b) => a - b), waited.map((_, i) => i));
+});
+
+// The most memory a step used, printed at its end, is what its size is set
+// from; and on an empty tree a step could pass and say nothing.
+test(`${CI}: every step that reads the tree begins by saying what it saw`, () => {
+  const first = [
+    `            trap 'echo "memory-peak $(cat /sys/fs/cgroup/memory.peak || echo unknown)"' EXIT`,
+    `            [ -n "$(ls -A /workspace)" ] || { echo "the tree is not mounted"; exit 1; }`,
+    `            echo "tree-files $(find /workspace ! -type d | wc -l)"`,
+  ].join("\n");
+  for (const state of states(CI)) {
+    const text = stateText(CI, state);
+    if (!text.includes("mount_path: /workspace")) continue;
+    const begins = [`set -u\n${first}`, `set -eu\n${first}`].some((head) =>
+      text.includes(`          - |\n            ${head}\n`),
+    );
+    assert.ok(begins, `${state} does not`);
+  }
+});
+
+// GitHub's Replay job, whose script starts containers, is a step in each live
+// image and one with this tree's worker. The runs wait at a gate from one
+// step to the next, and a step may wait for room for up to six hours.
+test(`${CI}: Replay records in the live images and replays with this tree's worker`, () => {
+  for (const [state, image, runs] of [
+    ["REPLAY_RECORD_LIVE", "REPLAY_LIVE", "/replay/live"],
+    ["REPLAY_RECORD_BEFORE", "REPLAY_BEFORE", "/replay/before"],
+  ]) {
+    const text = stateText(CI, state);
+    assert.ok(text.includes(`        image: '{{{${image}.output.stdout}}}'\n`), `${state}: its image`);
+    assert.match(text, /check\.mjs record$/m);
+    assert.ok(text.includes(` ${runs}/`), `${state}: keeps its runs in ${runs}`);
+  }
+  const replay = stateText(CI, "REPLAY");
+  for (const mode of ["replay", "finish"]) assert.match(replay, new RegExp(`check\\.mjs ${mode} `));
+  const gate = read(".github/replay-check/check.mjs").match(/^const gate = .*timeout: "(\d+)s"/m);
+  assert.ok(Number(gate?.[1]) >= 24 * 3600, "a run's gate outlasts the wait for room");
 });
 
 test("every GitHub job has its state in a pipeline or a recorded reason", () => {

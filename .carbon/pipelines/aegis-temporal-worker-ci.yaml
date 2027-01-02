@@ -65,6 +65,11 @@ spec:
     # no limit ends after 6 hours (AEGIS ADR-015, Update of 2026-12-23).
     timeout: 12h
     initial_state: START
+    storage:
+      shared_volumes:
+        # The Temporal CLI, the live images' names and the runs they began.
+        - name: replay
+          size_limit_bytes: 536870912
     states:
       # The steps run one after another, the short ones first: they share one
       # large server with the other trees' runs, and steps that start together
@@ -92,6 +97,9 @@ spec:
         command:
           - |
             set -u
+            trap 'echo "memory-peak $(cat /sys/fs/cgroup/memory.peak || echo unknown)"' EXIT
+            [ -n "$(ls -A /workspace)" ] || { echo "the tree is not mounted"; exit 1; }
+            echo "tree-files $(find /workspace ! -type d | wc -l)"
             cp -a /workspace/. /src/
             cd /src
             status=0
@@ -129,6 +137,9 @@ spec:
         command:
           - |
             set -eu
+            trap 'echo "memory-peak $(cat /sys/fs/cgroup/memory.peak || echo unknown)"' EXIT
+            [ -n "$(ls -A /workspace)" ] || { echo "the tree is not mounted"; exit 1; }
+            echo "tree-files $(find /workspace ! -type d | wc -l)"
             cp -a /workspace/. /src/
             cd /src
             npm ci
@@ -145,13 +156,193 @@ spec:
             - preset: npm
         transitions: []
 
+      # ---- replay: Replay -------------------------------------------------
+      # Runs that the live worker began go on when this tree's worker takes them
+      # over. GitHub's job does it with .github/replay-check/run.sh, which starts
+      # containers; a step has no container engine (ITEM-521), so here each of
+      # run.sh's parts is a step, and the Temporal server runs inside it:
+      # - REPLAY_PREPARE reads which images are live (live.sh) and fetches the
+      #   Temporal CLI run.sh uses, whose server is the version production runs.
+      #   It runs in the full Node image, as TEST does: that one has curl;
+      # - REPLAY_LIVE and REPLAY_BEFORE print one image's name each and nothing
+      #   else: the next step's image is their output. With one image live, both
+      #   print it;
+      # - REPLAY_RECORD_… begin runs in that image, and keep the server's
+      #   database and the histories in the volume `replay`;
+      # - REPLAY builds this tree's worker as the Dockerfile does and lets it
+      #   take the runs over, from a copy of each database.
+      # It needs no image built here, so no step is tied to a build host. GitHub
+      # runs the built image itself; that its Node and its native bridge work is
+      # IMAGE_NODE's check.
+      REPLAY_PREPARE:
+        kind: ContainerRun
+        name: Replay, the live images and Temporal
+        needs: [TEST]
+        image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/node@sha256:2eff7bfe375e165896a9398f15ec98647a1882909c9fb31fca16dd3e1dfe3624
+        shell: true
+        command:
+          - |
+            set -eu
+            trap 'echo "memory-peak $(cat /sys/fs/cgroup/memory.peak || echo unknown)"' EXIT
+            [ -n "$(ls -A /workspace)" ] || { echo "the tree is not mounted"; exit 1; }
+            echo "tree-files $(find /workspace ! -type d | wc -l)"
+            bash /workspace/.github/replay-check/live.sh list > /replay/images
+            cat /replay/images
+            curl -fsSL -o /tmp/cli.tar.gz \
+              https://github.com/temporalio/cli/releases/download/v0.12.0/temporal_cli_0.12.0_linux_amd64.tar.gz
+            echo "5c4ac5de2b1aad12488501fbab75719e1f2ee1397b580dd862781a43f84f9b1f  /tmp/cli.tar.gz" | sha256sum -c -
+            tar -xzf /tmp/cli.tar.gz -C /tmp temporal
+            cp /tmp/temporal /replay/temporal
+        volumes:
+          - { name: tree, mount_path: /workspace, read_only: true }
+          - { name: replay, mount_path: /replay }
+        resources: { cpu: 1000, memory: 1Gi, timeout: 10m }
+        network:
+          egress:
+            - { host: ghcr.io, ports: [443], protocol: tls }
+            - { host: github.com, ports: [443], protocol: tls }
+            - { host: release-assets.githubusercontent.com, ports: [443], protocol: tls }
+            - { host: objects.githubusercontent.com, ports: [443], protocol: tls }
+        transitions: []
+
+      REPLAY_LIVE:
+        kind: ContainerRun
+        name: Replay, the image that is live
+        needs: [REPLAY_PREPARE]
+        image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/node:24-slim@sha256:c86ecead9e55a5210ac1727de38a4ca840bf03dcaf34dc9749addbf383b1920c
+        command: [sh, -c, "head -n 1 /replay/images | tr -d '\\n'"]
+        volumes:
+          - { name: replay, mount_path: /replay, read_only: true }
+        resources: { cpu: 250, memory: 256Mi, timeout: 10m }
+        transitions: []
+
+      REPLAY_BEFORE:
+        kind: ContainerRun
+        name: Replay, the image that is live or was before
+        needs: [REPLAY_LIVE]
+        image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/node:24-slim@sha256:c86ecead9e55a5210ac1727de38a4ca840bf03dcaf34dc9749addbf383b1920c
+        command: [sh, -c, "tail -n 1 /replay/images | tr -d '\\n'"]
+        volumes:
+          - { name: replay, mount_path: /replay, read_only: true }
+        resources: { cpu: 250, memory: 256Mi, timeout: 10m }
+        transitions: []
+
+      REPLAY_RECORD_LIVE:
+        kind: ContainerRun
+        name: Replay, runs begun on the live image
+        needs: [REPLAY_BEFORE]
+        image: '{{{REPLAY_LIVE.output.stdout}}}'
+        shell: true
+        command:
+          - |
+            set -eu
+            trap 'echo "memory-peak $(cat /sys/fs/cgroup/memory.peak || echo unknown)"' EXIT
+            [ -n "$(ls -A /workspace)" ] || { echo "the tree is not mounted"; exit 1; }
+            echo "tree-files $(find /workspace ! -type d | wc -l)"
+            cp /replay/temporal /tmp/temporal
+            mkdir -p /tmp/runs /app/replay-check /replay/live
+            cp /workspace/.github/replay-check/check.mjs /app/replay-check/
+            /tmp/temporal server start-dev --headless --log-level error \
+              --db-filename /tmp/runs/temporal.db &
+            server=$!
+            node /app/replay-check/check.mjs record
+            # The server is stopped before its database is copied.
+            kill "$server" && wait "$server" || true
+            cp -r /tmp/runs/. /replay/live/
+        env:
+          TEMPORAL_ADDRESS: 127.0.0.1:7233
+          WORK_DIR: /tmp/runs
+        volumes:
+          - { name: tree, mount_path: /workspace, read_only: true }
+          - { name: replay, mount_path: /replay }
+        resources: { cpu: 2000, memory: 3Gi, timeout: 20m }
+        transitions: []
+
+      REPLAY_RECORD_BEFORE:
+        kind: ContainerRun
+        name: Replay, runs begun on the image before it
+        needs: [REPLAY_RECORD_LIVE]
+        image: '{{{REPLAY_BEFORE.output.stdout}}}'
+        shell: true
+        command:
+          - |
+            set -eu
+            trap 'echo "memory-peak $(cat /sys/fs/cgroup/memory.peak || echo unknown)"' EXIT
+            [ -n "$(ls -A /workspace)" ] || { echo "the tree is not mounted"; exit 1; }
+            echo "tree-files $(find /workspace ! -type d | wc -l)"
+            cp /replay/temporal /tmp/temporal
+            mkdir -p /tmp/runs /app/replay-check /replay/before
+            cp /workspace/.github/replay-check/check.mjs /app/replay-check/
+            /tmp/temporal server start-dev --headless --log-level error \
+              --db-filename /tmp/runs/temporal.db &
+            server=$!
+            node /app/replay-check/check.mjs record
+            # The server is stopped before its database is copied.
+            kill "$server" && wait "$server" || true
+            cp -r /tmp/runs/. /replay/before/
+        env:
+          TEMPORAL_ADDRESS: 127.0.0.1:7233
+          WORK_DIR: /tmp/runs
+        volumes:
+          - { name: tree, mount_path: /workspace, read_only: true }
+          - { name: replay, mount_path: /replay }
+        resources: { cpu: 2000, memory: 3Gi, timeout: 20m }
+        transitions: []
+
+      REPLAY:
+        kind: ContainerRun
+        name: Replay
+        needs: [REPLAY_RECORD_BEFORE]
+        image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/node:24-slim@sha256:c86ecead9e55a5210ac1727de38a4ca840bf03dcaf34dc9749addbf383b1920c
+        shell: true
+        command:
+          - |
+            set -eu
+            trap 'echo "memory-peak $(cat /sys/fs/cgroup/memory.peak || echo unknown)"' EXIT
+            [ -n "$(ls -A /workspace)" ] || { echo "the tree is not mounted"; exit 1; }
+            echo "tree-files $(find /workspace ! -type d | wc -l)"
+            cp -a /workspace/. /src/
+            cd /src
+            npm ci
+            npm run build
+            mkdir -p /src/replay-check
+            cp .github/replay-check/check.mjs replay-check/
+            cp /replay/temporal /tmp/temporal
+            status=0
+            for image in live before; do
+              echo "runs begun on: $image"
+              cp -r "/replay/$image" "/tmp/$image"
+              /tmp/temporal server start-dev --headless --log-level error \
+                --db-filename "/tmp/$image/temporal.db" &
+              server=$!
+              export WORK_DIR="/tmp/$image"
+              node replay-check/check.mjs replay || status=1
+              node replay-check/check.mjs finish || status=1
+              kill "$server" && wait "$server" || true
+            done
+            exit "$status"
+        env:
+          TEMPORAL_ADDRESS: 127.0.0.1:7233
+        volumes:
+          - { name: tree, mount_path: /workspace, read_only: true }
+          - { name: replay, mount_path: /replay, read_only: true }
+        resources: { cpu: 2000, memory: 4Gi, timeout: 40m }
+        cache:
+          key: npm-aegis-temporal-worker-replay
+          restore_keys: [npm-aegis-temporal-worker-]
+          paths: [/root/.npm]
+        network:
+          egress:
+            - preset: npm
+        transitions: []
+
       # ---- image: Image ---------------------------------------------------
       # "Build the image" is an image.build of the Dockerfile at the tree's
       # root, as `docker build -t aegis-temporal-worker:ci .` was.
       IMAGE:
         kind: image.build
         name: The worker's image (Dockerfile)
-        needs: [TEST]
+        needs: [REPLAY]
         source: { tree: '{{input.carbon_pipeline.tree}}', revision: '{{input.carbon_pipeline.revision_id}}' }
         context: .
         file: Dockerfile
@@ -182,6 +373,9 @@ spec:
         command:
           - |
             set -eu
+            trap 'echo "memory-peak $(cat /sys/fs/cgroup/memory.peak || echo unknown)"' EXIT
+            [ -n "$(ls -A /workspace)" ] || { echo "the tree is not mounted"; exit 1; }
+            echo "tree-files $(find /workspace ! -type d | wc -l)"
             major="$(cat /workspace/.nvmrc)"
             node="$(node -p process.versions.node)"
             echo "The image runs Node ${node}; .nvmrc says ${major}."
@@ -211,6 +405,9 @@ spec:
         command:
           - |
             set -u
+            trap 'echo "memory-peak $(cat /sys/fs/cgroup/memory.peak || echo unknown)"' EXIT
+            [ -n "$(ls -A /workspace)" ] || { echo "the tree is not mounted"; exit 1; }
+            echo "tree-files $(find /workspace ! -type d | wc -l)"
             cd /workspace
             status=0
             node --test scripts/ci/*.test.mjs || status=1
