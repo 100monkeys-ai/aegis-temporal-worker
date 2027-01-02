@@ -1947,6 +1947,47 @@ describe("an agent run starts once per step", () => {
     });
   });
 
+  // AEGIS ADR-100 D5.
+  it("resolves an agent's name in the run's tenant and starts it there", async () => {
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ id: AGENT }),
+    });
+    executeAgentMock.mockResolvedValue([
+      {
+        event_type: "ExecutionCompleted",
+        execution_id: "run-1",
+        timestamp: "2026-10-09T00:00:00Z",
+        final_output: "ok",
+        total_iterations: 1,
+      },
+    ]);
+
+    await executeAgentActivity({
+      agentId: "my-writer",
+      input: "task",
+      context: {},
+      tenantId: "tenant-a",
+    });
+
+    expect(fetchMock.mock.calls).toEqual([
+      [
+        "http://orchestrator.test/v1/agents/lookup/my-writer",
+        {
+          headers: {
+            Authorization: "Bearer test-token",
+            "X-Tenant-Id": "tenant-a",
+          },
+        },
+      ],
+    ]);
+    expect(executeAgentMock.mock.calls[0][0]).toMatchObject({
+      agent_id: AGENT,
+      tenant_id: "tenant-a",
+    });
+  });
+
   it("sends no timeout_seconds: the orchestrator bounds the run by the agent's own limit", async () => {
     executeAgentMock.mockResolvedValue([
       {

@@ -5388,6 +5388,64 @@ describe("a ContainerRun step's repository volume and network policy", () => {
     expect(call.tenant_id).toBe("u-test");
   });
 
+  // AEGIS ADR-100 D5: a nested workflow acts for its parent's tenant, so an
+  // agent of the person's own is found there too.
+  it("runs a nested workflow, and the agent it names, in the parent run's tenant", async () => {
+    activityMocks.fetchWorkflowDefinition.mockImplementation(
+      async (id: string) =>
+        id === "wf-1"
+          ? baseDefinition(
+              {
+                NEST: {
+                  kind: "Subworkflow",
+                  subworkflow_id: "wf-child",
+                  transitions: [],
+                },
+              },
+              "NEST",
+            )
+          : baseDefinition(
+              {
+                WRITE: {
+                  kind: "Agent",
+                  agent: "my-writer",
+                  input: "go",
+                  transitions: [],
+                },
+              },
+              "WRITE",
+            ),
+    );
+    const completed = { status: "completed", output: "done", iterations: 1 };
+    activityMocks.executeAgentActivity.mockResolvedValue(completed);
+    terminalActivityMocks.executeAgentActivity.mockResolvedValue(completed);
+    agentRunLimitSecondsMock.mockClear();
+    groupMocks.executeChild.mockReset();
+    groupMocks.executeChild.mockImplementation(
+      async (_type: string, options: any) => aegis_workflow(options.args[0]),
+    );
+
+    const result = await aegis_workflow({
+      workflow_id: "wf-1",
+      input: {},
+      tenant_id: "u-test",
+    });
+
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe("completed");
+    expect(activityMocks.fetchWorkflowDefinition.mock.calls).toEqual([
+      ["wf-1", "u-test"],
+      ["wf-child", "u-test"],
+    ]);
+    const mine = { agentId: "my-writer", tenantId: "u-test" };
+    expect(agentRunLimitSecondsMock.mock.calls).toEqual([[mine]]);
+    const started = [
+      ...activityMocks.executeAgentActivity.mock.calls,
+      ...terminalActivityMocks.executeAgentActivity.mock.calls,
+    ];
+    expect(started).toEqual([[expect.objectContaining(mine)]]);
+  });
+
   // gate015's run 8915d900: a judge of the person's own workspace is found
   // only when its verdict is asked for in the run's tenant.
   it("names the run's tenant when it asks an Agent state's validator and judges for a verdict", async () => {
