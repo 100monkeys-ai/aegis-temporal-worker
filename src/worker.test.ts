@@ -64,8 +64,15 @@ const { host } = vi.hoisted(() => ({
     hostLoss: vi.fn<() => Promise<string | undefined>>(),
     untilHostLost: vi.fn<() => Promise<string | undefined>>(),
     untilHostRuns: vi.fn<() => Promise<void>>(),
+    isDrained: vi.fn<() => Promise<boolean>>(),
+    untilDrained: vi.fn<() => Promise<boolean>>(),
+    untilDrainEnds: vi.fn<(signal: AbortSignal) => Promise<boolean>>(),
   },
 }));
+const { stop } = vi.hoisted(() => ({
+  stop: { endWorkInHand: vi.fn(), workMayGoOn: vi.fn() },
+}));
+vi.mock("./stop.js", () => stop);
 vi.mock("./host.js", () => host);
 
 vi.mock("./logger.js", () => ({
@@ -102,6 +109,10 @@ describe("startWorker", () => {
     host.hostLoss.mockReset().mockResolvedValue(undefined);
     host.untilHostLost.mockReset().mockReturnValue(new Promise(() => {}));
     host.untilHostRuns.mockReset().mockResolvedValue(undefined);
+    host.isDrained.mockReset().mockResolvedValue(false);
+    host.untilDrained.mockReset().mockReturnValue(new Promise(() => {}));
+    host.untilDrainEnds.mockReset().mockReturnValue(new Promise(() => {}));
+    stop.endWorkInHand.mockReset();
   });
 
   afterEach(() => {
@@ -263,6 +274,7 @@ describe("startWorker", () => {
       lost.tell("podman_unreachable");
       await settled();
       expect(first.shutdown).toHaveBeenCalledTimes(1);
+      expect(stop.endWorkInHand).toHaveBeenCalledWith("podman_unreachable");
       expect(startupView()).toEqual({
         ready: false,
         waiting_for: "this server to run containers again: podman_unreachable",
@@ -334,6 +346,122 @@ describe("startWorker", () => {
       runs.tell();
       await working;
       expect(createWorker).toHaveBeenCalledTimes(1);
+    });
+
+    // AEGIS ADR-152, Update `node-drain-2027-01-01`, O5 and O6.
+    describe("and beside a node an operator drains", () => {
+      const NODE = "11111111-2222-4333-8444-555555555555";
+
+      beforeEach(() => {
+        temporal.nodeId = NODE;
+        temporal.imageBuildsTenant = "t-1";
+      });
+
+      it("leaves the shared queues alone, ends no work in hand, and goes on with its node's own", async () => {
+        const [shared, own, builds] = [
+          lastingWorker(),
+          lastingWorker(),
+          lastingWorker(),
+        ];
+        const again = [lastingWorker(), lastingWorker()];
+        for (const worker of [shared, own, builds, ...again]) {
+          createWorker.mockResolvedValueOnce(worker);
+        }
+        const drained = told<boolean>();
+        const ended = told<boolean>();
+        host.untilDrained.mockReturnValueOnce(drained.promise);
+        host.untilDrainEnds.mockReturnValueOnce(ended.promise);
+
+        const working = startWorker();
+        await settled();
+        // Work in hand may take as long as it takes.
+        for (const options of [started()[0], started()[2]]) {
+          expect(options.shutdownGraceTime).toBe("3650 days");
+        }
+        expect(started()[1]).not.toHaveProperty("shutdownGraceTime");
+
+        drained.tell(true);
+        await settled();
+        expect(shared.shutdown).toHaveBeenCalledTimes(1);
+        expect(builds.shutdown).toHaveBeenCalledTimes(1);
+        expect(own.shutdown).not.toHaveBeenCalled();
+        expect(stop.endWorkInHand).not.toHaveBeenCalled();
+
+        // A second worker on a queue the first has not left is not made.
+        ended.tell(true);
+        await settled();
+        expect(createWorker).toHaveBeenCalledTimes(3);
+        shared.end();
+        builds.end();
+        await settled();
+        expect(
+          started()
+            .slice(3)
+            .map((options) => options.taskQueue),
+        ).toEqual(["aegis-agents", "aegis-agents@image-builds@t-1"]);
+        expect(again[0].run).toHaveBeenCalledTimes(1);
+
+        for (const worker of [own, ...again]) worker.end();
+        await working;
+      });
+
+      it("takes nothing from the shared queues at its start", async () => {
+        const own = lastingWorker();
+        createWorker.mockResolvedValueOnce(own);
+        host.isDrained.mockResolvedValue(true);
+
+        void startWorker();
+        await settled();
+        expect(started().map((options) => options.taskQueue)).toEqual([
+          `aegis-agents@${NODE}`,
+        ]);
+        expect(own.run).toHaveBeenCalledTimes(1);
+      });
+
+      it("ends the work in hand when the server can run no container any more", async () => {
+        const all = [lastingWorker(), lastingWorker(), lastingWorker()];
+        for (const worker of all) createWorker.mockResolvedValueOnce(worker);
+        const drained = told<boolean>();
+        const lost = told<string>();
+        host.untilDrained.mockReturnValueOnce(drained.promise);
+        host.untilHostLost.mockReturnValueOnce(lost.promise);
+        host.untilHostRuns.mockReturnValueOnce(new Promise(() => {}));
+
+        void startWorker();
+        await settled();
+        drained.tell(true);
+        await settled();
+        lost.tell("podman_unreachable");
+        await settled();
+        expect(stop.endWorkInHand).toHaveBeenCalledWith("podman_unreachable");
+        expect(all[1].shutdown).toHaveBeenCalledTimes(1);
+      });
+
+      // The last of these: the process stays told to stop.
+      it("ends when the process is told to stop, and waits for no end of the drain", async () => {
+        const own = lastingWorker();
+        createWorker.mockResolvedValueOnce(own);
+        host.isDrained.mockResolvedValue(true);
+        host.untilDrainEnds.mockImplementationOnce(
+          (signal) =>
+            new Promise((resolve) => {
+              signal.addEventListener("abort", () => resolve(false));
+            }),
+        );
+
+        let over = false;
+        void startWorker().then(() => {
+          over = true;
+        });
+        await settled();
+        process.emit("SIGTERM");
+        expect(stop.endWorkInHand).toHaveBeenCalledTimes(1);
+        await settled();
+        expect(over, "its node's own work has not ended yet").toBe(false);
+        own.end();
+        await settled();
+        expect(over).toBe(true);
+      });
     });
 
     // Two workers on one queue at a time are not known to be allowed, and the

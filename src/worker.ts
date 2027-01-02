@@ -10,8 +10,16 @@ import * as activitiesModule from "./activities/index.js";
 import { instrumentActivity } from "./observability/metrics.js";
 import { platformConfigFromEnv } from "./platform/config.js";
 import { platformIdentity, startPlatform } from "./platform/client.js";
-import { hostLoss, untilHostLost, untilHostRuns } from "./host.js";
+import {
+  hostLoss,
+  isDrained,
+  untilDrained,
+  untilDrainEnds,
+  untilHostLost,
+  untilHostRuns,
+} from "./host.js";
 import { markReady, markWaiting, waitFor } from "./startup.js";
+import { endWorkInHand, workMayGoOn } from "./stop.js";
 import {
   advertiseNodeTaskQueue,
   imageBuildTaskQueue,
@@ -48,6 +56,34 @@ const activities = instrumentActivities(
 /** How long work in hand may take to end once this server is lost. */
 export const ENDS_WITHIN_MS = 60_000;
 
+/**
+ * How long a worker of the shared queues lets its work in hand go on once it
+ * takes no more: a drain has no time limit. A stop of this process and a lost
+ * server end that work themselves (./stop.ts).
+ */
+const AS_LONG_AS_IT_TAKES = "3650 days";
+
+let hearsStops = false;
+/** Aborted once this process is told to stop. */
+const stopping = new AbortController();
+
+/**
+ * End the work in hand, and any wait for a drain's end, when this process is
+ * told to stop: the signals at which Temporal's runtime shuts its workers
+ * down. Called once that runtime is there, because a signal that is listened
+ * to no longer ends the process by itself.
+ */
+function endWorkAtStop(): void {
+  if (hearsStops) return;
+  hearsStops = true;
+  for (const signal of ["SIGINT", "SIGTERM", "SIGQUIT", "SIGUSR2"] as const) {
+    process.once(signal, () => {
+      stopping.abort();
+      endWorkInHand("the worker is stopping");
+    });
+  }
+}
+
 /** Says that this worker takes no work, and what this server lost. */
 function rest(lost: string): void {
   markWaiting(`this server to run containers again: ${lost}`);
@@ -57,16 +93,85 @@ function rest(lost: string): void {
   );
 }
 
+/** The workers that run now, each until its work in hand has ended. */
+class Running {
+  private workers: Worker[] = [];
+
+  constructor(private readonly temporal: TemporalConnection) {}
+
+  async run(workers: Worker[]): Promise<void> {
+    this.workers = [...this.workers, ...workers];
+    this.temporal.follow(this.workers);
+    await Promise.all(workers.map((worker) => worker.run()));
+    this.workers = this.workers.filter((worker) => !workers.includes(worker));
+    this.temporal.follow(this.workers);
+  }
+
+  /** These take no more work. */
+  shutdown(workers: Worker[] = this.workers): void {
+    for (const worker of workers) {
+      if (worker.getState() === "RUNNING") worker.shutdown();
+    }
+  }
+}
+
 /**
- * Runs `workers` until they end, which answers undefined, or until this
- * server can run no container. Then they are shut down as at any stop of this
+ * Runs workers until they end, which answers undefined, or until this server
+ * can run no container. Then they are shut down as at any stop of this
  * process, work in hand included, and the answer is what was lost.
+ *
+ * While an operator drains the node, the queues it shares with other nodes are
+ * left to those: nothing more is taken from them, what was taken is finished,
+ * and the node's own queue goes on, since no other node has the images its
+ * states need.
  */
 async function workUntilHostLost(
-  workers: Worker[],
+  temporal: TemporalConnection,
+  connection: NativeConnection,
+  drainedAtStart: boolean,
+  buildsTenant: string | undefined,
 ): Promise<string | undefined> {
   const watch = new AbortController();
-  const running = Promise.all(workers.map((worker) => worker.run()));
+  const over = AbortSignal.any([watch.signal, stopping.signal]);
+  const at = new Running(temporal);
+  const own = drainedAtStart
+    ? { shared: [], own: await createOwnWorker(connection) }
+    : await createWorkers(connection, buildsTenant);
+  markReady();
+
+  const takeShared = async (): Promise<void> => {
+    let workers: Worker[] = own.shared;
+    for (;;) {
+      if (workers.length === 0) {
+        logger.info(
+          "The node is drained; the worker takes nothing from the shared queues",
+        );
+        if (!(await untilDrainEnds(over))) return;
+        const open = temporal.current() ?? connection;
+        workers = await createSharedWorkers(open, buildsTenant);
+        if (over.aborted) return;
+        // The certificate may have been renewed while they were made.
+        const now = temporal.current();
+        if (now && now !== open) {
+          for (const worker of workers) worker.connection = now;
+        }
+        logger.info("The drain is over; the worker takes shared work again");
+      }
+      const ended = at.run(workers);
+      const drained = await Promise.race([
+        ended.then(() => false),
+        untilDrained(over),
+      ]);
+      if (drained) at.shutdown(workers);
+      // A second worker on a queue the first has not left is not known to be
+      // allowed, so the next ones wait for the work in hand.
+      await ended;
+      if (!drained) return;
+      workers = [];
+    }
+  };
+
+  const running = Promise.all([at.run(own.own), takeShared()]);
   let limit: NodeJS.Timeout | undefined;
   try {
     const lost = await Promise.race([
@@ -75,9 +180,9 @@ async function workUntilHostLost(
     ]);
     if (!lost) return undefined;
     rest(lost);
-    for (const worker of workers) {
-      if (worker.getState() === "RUNNING") worker.shutdown();
-    }
+    watch.abort();
+    endWorkInHand(lost);
+    at.shutdown();
     // A second worker on a queue the first has not left is not known to be
     // allowed; the process that is started again has none.
     const overdue = new Promise<never>((_, reject) => {
@@ -134,6 +239,8 @@ export async function startWorker(): Promise<void> {
       "Connected to Temporal Server",
     );
 
+    endWorkAtStop();
+
     let lost = await hostLoss();
     if (lost) rest(lost);
     for (;;) {
@@ -141,10 +248,14 @@ export async function startWorker(): Promise<void> {
         await untilHostRuns();
         logger.info("This server runs containers again");
       }
-      const workers = await createWorkers(await connected(), buildsTenant);
-      temporal.follow(workers);
-      markReady();
-      lost = await workUntilHostLost(workers);
+      workMayGoOn();
+      const drained = await waitFor("its orchestrator", isDrained);
+      lost = await workUntilHostLost(
+        temporal,
+        await connected(),
+        drained,
+        buildsTenant,
+      );
       temporal.follow([]);
       if (!lost) return;
     }
@@ -165,7 +276,24 @@ export async function startWorker(): Promise<void> {
 async function createWorkers(
   connection: NativeConnection,
   buildsTenant: string | undefined,
+): Promise<{ shared: Worker[]; own: Worker[] }> {
+  const run = await createRunWorker(connection);
+  const own = await createOwnWorker(connection);
+  const builds = await createBuildsWorker(connection, buildsTenant);
+  return { shared: [run, ...builds], own };
+}
+
+/** The workers of the queues this node shares with others. */
+async function createSharedWorkers(
+  connection: NativeConnection,
+  buildsTenant: string | undefined,
 ): Promise<Worker[]> {
+  const run = await createRunWorker(connection);
+  return [run, ...(await createBuildsWorker(connection, buildsTenant))];
+}
+
+/** The worker of the runs' queue: their workflow tasks and activities. */
+async function createRunWorker(connection: NativeConnection): Promise<Worker> {
   // Create worker pointing to workflows directory
   // Using fileURLToPath for ESM compatibility
   const worker = await Worker.create({
@@ -182,6 +310,7 @@ async function createWorkers(
       // Ignore non-deterministic modules that are imported by dependencies but not used at runtime
       ignoreModules: ["fs", "path", "os", "crypto"],
     },
+    shutdownGraceTime: AS_LONG_AS_IT_TAKES,
   });
 
   logger.info(
@@ -191,11 +320,18 @@ async function createWorkers(
     },
     "Temporal worker created successfully",
   );
+  return worker;
+}
 
-  // AEGIS ADR-174 D6: an image built with no publish binding stays on this
-  // node, so the run's later states that use it are sent to a queue only
-  // this node's worker polls. Activities only: the run's workflow tasks stay
-  // on the run's queue.
+/**
+ * AEGIS ADR-174 D6: an image built with no publish binding stays on this node,
+ * so the run's later states that use it are sent to a queue only this node's
+ * worker polls. Activities only: the run's workflow tasks stay on the run's
+ * queue. None when the node is not named.
+ */
+async function createOwnWorker(
+  connection: NativeConnection,
+): Promise<Worker[]> {
   const nodeQueue = nodeTaskQueue(
     config.temporal.taskQueue,
     config.temporal.nodeId,
@@ -214,9 +350,17 @@ async function createWorkers(
     advertiseNodeTaskQueue(nodeQueue);
     logger.info({ taskQueue: nodeQueue }, "Node task queue worker created");
   }
+  return nodeWorker ? [nodeWorker] : [];
+}
 
-  // Beside a build host, it also answers which host takes a run's image
-  // builds, on the queue only its tenant's build hosts poll.
+/**
+ * Beside a build host, the worker that answers which host takes a run's image
+ * builds, on the queue only its tenant's build hosts poll.
+ */
+async function createBuildsWorker(
+  connection: NativeConnection,
+  buildsTenant: string | undefined,
+): Promise<Worker[]> {
   const buildsWorker = buildsTenant
     ? await Worker.create({
         connection,
@@ -225,15 +369,11 @@ async function createWorkers(
         activities: {
           chooseBuildHostActivity: activities.chooseBuildHostActivity,
         },
+        shutdownGraceTime: AS_LONG_AS_IT_TAKES,
       })
     : undefined;
   if (buildsWorker) {
     logger.info({ tenant: buildsTenant }, "Image build queue worker created");
   }
-
-  return [
-    worker,
-    ...(nodeWorker ? [nodeWorker] : []),
-    ...(buildsWorker ? [buildsWorker] : []),
-  ];
+  return buildsWorker ? [buildsWorker] : [];
 }

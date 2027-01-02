@@ -1,7 +1,9 @@
 /**
  * Whether the server this worker runs on can run a container. Its own
  * orchestrator watches the container engine, the FUSE daemon and the file
- * service, and names the one that is lost on /health/ready.
+ * service, and names the one that is lost on /health/ready. There it also says
+ * that an operator drains the node (AEGIS ADR-152, Update
+ * `node-drain-2027-01-01`): it then still runs containers.
  */
 import { logger } from "./logger.js";
 
@@ -16,14 +18,20 @@ const HOST_LOST: ReadonlySet<unknown> = new Set([
   "file_service_unreachable",
 ]);
 
+const DRAINED = "draining";
+
 interface Answer {
-  /** Core is ready, so this server runs containers. */
-  fit: boolean;
+  /** Core answered. */
+  heard: boolean;
+  /** Core is ready: the node takes new work. */
+  ready: boolean;
+  /** An operator drains the node, or it is stopping. */
+  drained: boolean;
   /** What this server lost. */
   lost?: string;
 }
 
-/** Neither fit nor lost when core is silent or unfit for another reason. */
+/** Nothing holds when core is silent or unfit for another reason. */
 async function askCore(): Promise<Answer> {
   const core = process.env.AEGIS_ORCHESTRATOR_URL || "http://localhost:8088";
   try {
@@ -32,12 +40,14 @@ async function askCore(): Promise<Answer> {
     });
     const { unfit } = (await response.json()) as { unfit?: string };
     return {
-      fit: response.ok,
+      heard: true,
+      ready: response.ok,
+      drained: unfit === DRAINED,
       ...(HOST_LOST.has(unfit) ? { lost: unfit } : {}),
     };
   } catch (error) {
     logger.debug({ err: error }, "The orchestrator did not say how it is");
-    return { fit: false };
+    return { heard: false, ready: false, drained: false };
   }
 }
 
@@ -72,9 +82,40 @@ export async function untilHostLost(
   }
 }
 
-/** Resolves once core says that this server is fit. */
+/** Resolves once core says that this server runs containers. */
 export async function untilHostRuns(): Promise<void> {
-  do {
+  for (;;) {
     await pause(ASK_EVERY_MS);
-  } while (!(await askCore()).fit);
+    const { ready, drained } = await askCore();
+    if (ready || drained) return;
+  }
 }
+
+/** Whether the node is drained. Throws while core does not answer. */
+export async function isDrained(): Promise<boolean> {
+  const { heard, drained } = await askCore();
+  if (!heard) {
+    throw new Error("the orchestrator did not say whether its node is drained");
+  }
+  return drained;
+}
+
+/** True once `holds` does; false once `signal` aborts. */
+async function until(
+  holds: (answer: Answer) => boolean,
+  signal: AbortSignal,
+): Promise<boolean> {
+  for (;;) {
+    await pause(ASK_EVERY_MS, signal);
+    if (signal.aborted) return false;
+    if (holds(await askCore())) return true;
+  }
+}
+
+/** True once the node is drained; false once `signal` aborts. */
+export const untilDrained = (signal: AbortSignal): Promise<boolean> =>
+  until((answer) => answer.drained, signal);
+
+/** True once the node takes new work again; false once `signal` aborts. */
+export const untilDrainEnds = (signal: AbortSignal): Promise<boolean> =>
+  until((answer) => answer.ready, signal);

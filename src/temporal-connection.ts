@@ -66,6 +66,11 @@ export class TemporalConnection {
     return next.connection;
   }
 
+  /** The open connection, for workers made beside those that are followed. */
+  current(): NativeConnection | undefined {
+    return this.connection;
+  }
+
   /**
    * Move `workers` to a new connection each time the certificate changes, in
    * place of those followed before. With none, the open connection stays as it

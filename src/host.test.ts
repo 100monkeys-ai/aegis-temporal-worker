@@ -4,7 +4,15 @@ vi.mock("./logger.js", () => ({
   logger: { info: vi.fn(), error: vi.fn(), warn: vi.fn(), debug: vi.fn() },
 }));
 
-import { ASK_EVERY_MS, hostLoss, untilHostLost, untilHostRuns } from "./host.js";
+import {
+  ASK_EVERY_MS,
+  hostLoss,
+  isDrained,
+  untilDrained,
+  untilDrainEnds,
+  untilHostLost,
+  untilHostRuns,
+} from "./host.js";
 
 const core = vi.fn<typeof fetch>();
 
@@ -85,6 +93,43 @@ describe("the server this worker runs on", () => {
     expect(await ended).toBeUndefined();
     await vi.advanceTimersByTimeAsync(3 * ASK_EVERY_MS);
     expect(core).not.toHaveBeenCalled();
+  });
+
+  // AEGIS ADR-152, Update `node-drain-2027-01-01`.
+  it("is drained when core says so, and still runs containers", async () => {
+    expect(await isDrained()).toBe(false);
+    lost("draining");
+    expect(await isDrained()).toBe(true);
+    expect(await hostLoss()).toBeUndefined();
+    const runs = untilHostRuns();
+    await vi.advanceTimersByTimeAsync(ASK_EVERY_MS);
+    await runs;
+  });
+
+  it("is not known to be drained or not while core is silent", async () => {
+    core.mockRejectedValue(new Error("connection refused"));
+    await expect(isDrained()).rejects.toThrow("did not say");
+  });
+
+  it("is drained from core's word on, and until core is ready again", async () => {
+    const watch = new AbortController();
+    const drained = untilDrained(watch.signal);
+    core.mockRejectedValue(new Error("connection refused"));
+    await vi.advanceTimersByTimeAsync(ASK_EVERY_MS);
+    lost("draining");
+    await vi.advanceTimersByTimeAsync(ASK_EVERY_MS);
+    expect(await drained).toBe(true);
+
+    let over = false;
+    void untilDrainEnds(watch.signal).then((ended) => {
+      over = ended;
+    });
+    core.mockRejectedValue(new Error("connection refused"));
+    await vi.advanceTimersByTimeAsync(ASK_EVERY_MS);
+    expect(over, "a core that restarts has not ended it").toBe(false);
+    fit();
+    await vi.advanceTimersByTimeAsync(ASK_EVERY_MS);
+    expect(over).toBe(true);
   });
 
   it("runs containers again only once core says so", async () => {

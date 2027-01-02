@@ -36,6 +36,7 @@ import type {
 import { fetchWorkflowDefinition } from "./workflow-activities.js";
 import { advertisedNodeTaskQueue } from "../placement.js";
 import { fitted } from "../step-outputs.js";
+import { endsAtStop } from "../stop.js";
 import {
   isOver,
   resourcesUntil,
@@ -455,7 +456,7 @@ async function reattachToRun(
 /** The current activity's context, or none when called outside an activity. */
 function currentActivityContext(): Context | undefined {
   try {
-    return Context.current();
+    return endsAtStop(Context.current());
   } catch {
     return undefined;
   }
