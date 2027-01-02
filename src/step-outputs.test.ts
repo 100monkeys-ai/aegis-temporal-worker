@@ -61,6 +61,47 @@ describe("shortened", () => {
     },
   );
 
+  // aegis-orchestrator, domain/step_output.rs: what its line says to a step,
+  // and to a command on a host.
+  const WORDS = [
+    "AEGIS keeps the beginning and the end of a step's output and no copy of the rest; to keep all of it, write it to a file and keep that as an artifact.",
+    "AEGIS keeps the beginning and the end of a command's output and no copy of the rest.",
+  ];
+  const line = (leftOut: number, words: string) =>
+    `\n[${leftOut} bytes left out here. ${words}]\n`;
+
+  it.each(WORDS)(
+    "counts on from an output that the orchestrator cut with the words %j",
+    (words) => {
+      const first = `it began\n${"é".repeat(8_000)}`;
+      const last = `${"─".repeat(16_000)}\n97 passed\n`;
+      const cut = `${first}${line(70_000, words)}${last}`;
+      const short = shortened(cut, 20_000);
+      expect(jsonBytes(short)).toBeLessThanOrEqual(20_002);
+      expect(short.split("bytes left out here")).toHaveLength(2);
+      const [said, leftOut] = LINE.exec(short) ?? ["", ""];
+      expect(said).toBe(line(Number(leftOut), words));
+      expect(bytes(short) - bytes(said) + Number(leftOut)).toBe(
+        bytes(first) + 70_000 + bytes(last),
+      );
+    },
+  );
+
+  it("counts on from an output that has several such lines", () => {
+    const [step, command] = WORDS;
+    const kept = ["a".repeat(9_000), "b".repeat(9_000), "c".repeat(40_000)];
+    const cut = `${kept[0]}${line(10, command)}${kept[1]}${line(500, step)}${kept[2]}`;
+    for (const most of [4_000, 45_000, 50_000]) {
+      const short = shortened(cut, most);
+      expect(jsonBytes(short)).toBeLessThanOrEqual(most + 2);
+      let sum = bytes(short);
+      for (const [said, leftOut] of short.matchAll(new RegExp(LINE, "g"))) {
+        sum += Number(leftOut) - bytes(said);
+      }
+      expect(sum).toBe(bytes(kept.join("")) + 510);
+    }
+  });
+
   it("leaves a text that fits as it is", () => {
     expect(shortened("one\ntwo\n", 10)).toBe("one\ntwo\n");
   });

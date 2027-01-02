@@ -36,9 +36,23 @@ const LEAST_SENT = 8 * KIB;
 /** No text is cut below this, however much there is beside it. */
 const LEAST_KEPT = 2 * KIB;
 
-/** What the line between the two ends says after the number, as the orchestrator writes it. */
-const LEFT_OUT =
-  " bytes left out here. AEGIS keeps the beginning and the end of a step's output and no copy of the rest; to keep all of it, write it to a file and keep that as an artifact.]\n";
+/**
+ * What the line between the two ends says after the number, as the
+ * orchestrator writes it (`domain/step_output.rs`): to a step, and to a
+ * command on a host, which can keep no artifact.
+ */
+const OF_A_STEP =
+  "AEGIS keeps the beginning and the end of a step's output and no copy of the rest; to keep all of it, write it to a file and keep that as an artifact.";
+const OF_A_COMMAND =
+  "AEGIS keeps the beginning and the end of a command's output and no copy of the rest.";
+
+/** Such a line, with the number and the words it has. */
+const LEFT_OUT = new RegExp(
+  `\\n\\[(\\d{1,15}) bytes left out here\\. (${[OF_A_STEP, OF_A_COMMAND]
+    .map((words) => words.replace(/\./g, "\\."))
+    .join("|")})\\]\\n`,
+  "g",
+);
 
 /** Room for that line. */
 const LINE_ROOM = 256;
@@ -117,28 +131,35 @@ function end(text: string, most: number): string {
   return text.slice(insideACharacter(text, from) ? from + 1 : from);
 }
 
-/** `text` before and after an earlier cut's line, and the number that names. */
-function parts(text: string): [string, number, string] | undefined {
-  const at = text.indexOf(LEFT_OUT);
-  if (at < 0) return undefined;
-  const open = text.lastIndexOf("\n[", at);
-  const said = text.slice(open + 2, at);
-  if (open < 0 || !/^\d+$/.test(said)) return undefined;
-  return [text.slice(0, open), Number(said), text.slice(at + LEFT_OUT.length)];
-}
-
-/** `text`, or its beginning and its end, weighing at most `most`. */
+/**
+ * `text`, or its beginning and its end, weighing at most `most`. The line of
+ * an earlier cut is kept whole or counted into the new one, so the numbers
+ * stay true.
+ */
 export function shortened(text: string, most: number): string {
   if (textWeight(text) <= most) return text;
   const room = Math.max(most - LINE_ROOM, 0);
   const forFirst = Math.floor(room / 4);
-  const earlier = parts(text);
-  const [first, before, last] = earlier ?? [text, 0, text];
-  const keptFirst = beginning(first, forFirst);
-  const keptLast = end(last, room - forFirst);
-  const whole = earlier ? utf8Bytes(first) + utf8Bytes(last) : utf8Bytes(text);
-  const leftOut = before + whole - utf8Bytes(keptFirst) - utf8Bytes(keptLast);
-  return `${keptFirst}\n[${leftOut}${LEFT_OUT}${keptLast}`;
+  let head = beginning(text, forFirst).length;
+  let tail = text.length - end(text, room - forFirst).length;
+  let words = OF_A_STEP;
+  let earlier = 0;
+  let lines = 0;
+  for (const found of text.matchAll(LEFT_OUT)) {
+    const [line, bytes, said] = found;
+    const from = found.index ?? 0;
+    const to = from + line.length;
+    // An output is a step's or a command's, and so are all its lines.
+    words = said;
+    if (from < tail && to > head) {
+      head = Math.min(head, from);
+      tail = Math.max(tail, to);
+      earlier += Number(bytes);
+      lines += utf8Bytes(line);
+    }
+  }
+  const leftOut = earlier + utf8Bytes(text.slice(head, tail)) - lines;
+  return `${text.slice(0, head)}\n[${leftOut} bytes left out here. ${words}]\n${text.slice(tail)}`;
 }
 
 type Fields = Record<string, unknown>;
