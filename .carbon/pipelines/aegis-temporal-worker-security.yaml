@@ -52,9 +52,10 @@ spec:
         transitions: []
 
       # ---- npm-audit: NPM Security Audit ----------------------------------
-      # The same command: the audit reads package-lock.json, installs
-      # nothing, and reports without failing the run (`|| true`), as on
-      # GitHub.
+      # The audit reads package-lock.json and installs nothing. A high or
+      # critical advisory in a production dependency fails the run, and one
+      # in a dev-only dependency does not (ADR-0074 clause 5). GitHub's job
+      # runs `--audit-level=moderate || true`, so it never fails.
       NPM_AUDIT:
         kind: ContainerRun
         name: NPM Security Audit
@@ -66,7 +67,7 @@ spec:
             set -eu
             cp -a /workspace/. /src/
             cd /src
-            npm audit --audit-level=moderate || true
+            npm audit --omit=dev --audit-level=high
         volumes:
           - { name: tree, mount_path: /workspace, read_only: true }
         resources: { cpu: 1000, memory: 2Gi, timeout: 10m }

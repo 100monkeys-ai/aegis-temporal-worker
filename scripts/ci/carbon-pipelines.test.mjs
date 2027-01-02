@@ -246,6 +246,17 @@ function stateText(name, state) {
   return out.join("\n");
 }
 
+// ADR-0074 clause 5: a high or critical advisory in a production dependency
+// fails the audit, and one in a dev-only dependency does not. GitHub's job
+// ends in `|| true`, so it is not what this one is held to.
+test(`${SECURITY}: NPM_AUDIT fails on a high advisory in a production dependency`, () => {
+  const audits = stateText(SECURITY, "NPM_AUDIT")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith("npm audit"));
+  assert.deepEqual(audits, ["npm audit --omit=dev --audit-level=high"]);
+});
+
 // GitHub's runner has openssl and node:24-slim has none: a test that runs it
 // needs TEST to run in the full Node image of the same line. Installing it in
 // the slim image takes plain http, as that image has no CA certificates, and
