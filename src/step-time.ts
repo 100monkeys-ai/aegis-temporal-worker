@@ -11,11 +11,22 @@
 import type { ContainerResources, StepArtifacts, StepCache } from "./types.js";
 
 /**
- * The longest a step's cache takes: five minutes to put it in and five to read
- * it out, as the orchestrator holds an edge host to them (CACHE_WITHIN in its
- * edge_run.rs).
+ * The longest a step's cache takes, in minutes: to put it in, and after the
+ * step to read it out, to store it and to evict older ones. The last three are
+ * the orchestrator's own limits (CACHE_READ_WITHIN, CACHE_STORED_WITHIN and
+ * CACHE_EVICTED_WITHIN in its step_files.rs): change them together. Past its
+ * limit a save is given up and the step's result stands; the rest is for that,
+ * since what is under way is waited for and removed: an estimate, not measured.
  */
-const CACHE_SECONDS = 2 * 5 * 60;
+const CACHE_MINUTES = { put: 5, read: 5, store: 10, evict: 2, spare: 3 };
+
+const CACHE_SECONDS =
+  60 *
+  (CACHE_MINUTES.put +
+    CACHE_MINUTES.read +
+    CACHE_MINUTES.store +
+    CACHE_MINUTES.evict +
+    CACHE_MINUTES.spare);
 
 /**
  * The longest a step's artifacts take, in minutes: the edge host reads them,

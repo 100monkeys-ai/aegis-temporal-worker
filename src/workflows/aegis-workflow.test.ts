@@ -8286,9 +8286,9 @@ describe("a state's timeout bounds its step", () => {
         );
 
     it.each([
-      ["a cache", { cache }, "1260 seconds"],
+      ["a cache", { cache }, "2160 seconds"],
       ["artifacts", { artifacts }, "2760 seconds"],
-      ["both", { cache, artifacts }, "3360 seconds"],
+      ["both", { cache, artifacts }, "4260 seconds"],
     ])(
       "gives a ContainerRun state's activity more time for %s, and its step none",
       async (_case, extra, limit) => {
@@ -8337,7 +8337,7 @@ describe("a state's timeout bounds its step", () => {
     });
 
     it.each([
-      ["cache", { cache }, 5],
+      ["cache", { cache }, 19],
       ["artifacts", { artifacts }, 31],
     ])("waits on for a step's %s", async (_what, files, minutes) => {
       build(files);
@@ -8381,7 +8381,7 @@ describe("a state's timeout bounds its step", () => {
       expect(scopeCancels).toHaveLength(1);
       expect(result.final_state).toBe("RECOVER");
       expect(result.blackboard?.BUILD.error).toBe(
-        "State BUILD timed out after 1200 s",
+        "State BUILD timed out after 2100 s",
       );
     });
 
