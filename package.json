@@ -59,11 +59,11 @@
     "@vitest/coverage-v8": "^5.1.2",
     "concurrently": "^10.1.0",
     "eslint": "^10.17.0",
-    "globals": "^17.15.0",
+    "globals": "^17.15.1",
     "prettier": "^3.10.3",
-    "tsx": "^4.23.16",
+    "tsx": "^4.23.18",
     "typescript": "^6.0.3",
-    "typescript-eslint": "8.76.0",
+    "typescript-eslint": "8.79.0",
     "vitest": "^5.1.2"
   },
   "engines": {
