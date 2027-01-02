@@ -719,7 +719,7 @@ export async function runRepositoryActionActivity(params: {
   // The request's one argument field: the commit message, tree_write's change
   // message, tree_land's intent, tree_cut's and archive_render's cut name,
   // and archive_deploy_wait's message unchanged, never parsed here (AEGIS
-  // ADR-149), as are alert_raise's and alert_resolve's JSON arguments
+  // ADR-149), as are alert_raise's, alert_resolve's and alert_heartbeat's JSON arguments
   // (Carbon Forge ADR-0228 D5); archive_push, drift_report and the diffs
   // send none.
   if (
@@ -730,7 +730,8 @@ export async function runRepositoryActionActivity(params: {
       params.action === "archive_render" ||
       params.action === "archive_deploy_wait" ||
       params.action === "alert_raise" ||
-      params.action === "alert_resolve") &&
+      params.action === "alert_resolve" ||
+      params.action === "alert_heartbeat") &&
     params.message !== undefined
   ) {
     request.message = params.message;

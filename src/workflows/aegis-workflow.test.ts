@@ -6724,6 +6724,12 @@ describe("an Action state runs the workflow's own operation", () => {
       { source: "aegis", dedupe_key: "deploy:main" },
       "resolved",
     ],
+    [
+      "alert_heartbeat",
+      { source: "{{input.task}}" },
+      { source: "name the judge" },
+      "",
+    ],
   ])(
     "'%s' sends its rendered arguments to the orchestrator as one JSON message",
     async (action, args, rendered, outcome) => {
@@ -7522,7 +7528,7 @@ describe("an Action state runs the workflow's own operation", () => {
     expect(result.status).toBe("failed");
     expect(result.final_state).toBe("STEP");
     expect(result.error).toBe(
-      "unknown action 'repository_push'; the actions are update_blackboard, repository_diff, repository_commit, repository_land, tree_diff, tree_write, drift_report, tree_land, tree_cut, archive_render, archive_push, archive_deploy_wait, alert_raise, alert_resolve, image_generate, host_state_plan, host_state_apply, edge_fleet_invoke, edge_daemon_release, http_check, tool_call, provider_state_plan, provider_state_apply, agent_create, workflow_create",
+      "unknown action 'repository_push'; the actions are update_blackboard, repository_diff, repository_commit, repository_land, tree_diff, tree_write, drift_report, tree_land, tree_cut, archive_render, archive_push, archive_deploy_wait, alert_raise, alert_resolve, alert_heartbeat, image_generate, host_state_plan, host_state_apply, edge_fleet_invoke, edge_daemon_release, http_check, tool_call, provider_state_plan, provider_state_apply, agent_create, workflow_create",
     );
     expect(activityMocks.runRepositoryActionActivity).not.toHaveBeenCalled();
     expect(activityMocks.runImageGenerateActivity).not.toHaveBeenCalled();

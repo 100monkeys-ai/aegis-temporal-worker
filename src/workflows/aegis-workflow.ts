@@ -765,6 +765,9 @@ const REPOSITORY_ACTIONS: Readonly<Record<string, RepositoryAction>> = {
   // workspace with its execution token, never gated.
   alert_raise: "alert_raise",
   alert_resolve: "alert_resolve",
+  // AEGIS ADR-147 Update `run-without-a-tree-2026-12-31` W6: a heartbeat of
+  // an alert source in the run's workspace.
+  alert_heartbeat: "alert_heartbeat",
 };
 
 /**
@@ -894,6 +897,7 @@ const ACTIONS = [
   "archive_deploy_wait",
   "alert_raise",
   "alert_resolve",
+  "alert_heartbeat",
   IMAGE_ACTION,
   "host_state_plan",
   "host_state_apply",
@@ -983,7 +987,8 @@ async function runRepositoryStep(
       action === "archive_render" ||
       action === "archive_deploy_wait" ||
       action === "alert_raise" ||
-      action === "alert_resolve"
+      action === "alert_resolve" ||
+      action === "alert_heartbeat"
         ? message
         : undefined,
     // The state this step is: the orchestrator's gate checks it against the
@@ -2713,7 +2718,8 @@ async function executeState(
       const repositoryAction = REPOSITORY_ACTIONS[state.action];
       const repositoryMessage =
         repositoryAction === "alert_raise" ||
-        repositoryAction === "alert_resolve"
+        repositoryAction === "alert_resolve" ||
+        repositoryAction === "alert_heartbeat"
           ? JSON.stringify(args)
           : repositoryAction === "tree_cut" ||
               repositoryAction === "archive_render" ||

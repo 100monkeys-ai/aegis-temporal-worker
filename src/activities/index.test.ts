@@ -2145,6 +2145,7 @@ describe("runRepositoryActionActivity", () => {
       '{"source":"aegis","severity":"high","subject":"x","dedupe_key":"k"}',
     ],
     ["alert_resolve", '{"source":"aegis","dedupe_key":"k"}'],
+    ["alert_heartbeat", '{"source":"aegis"}'],
   ] as const)(
     "sends the message with '%s', in the run's tenant",
     async (action, message) => {

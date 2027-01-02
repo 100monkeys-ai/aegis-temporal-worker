@@ -741,7 +741,10 @@ export type RepositoryAction =
   // Carbon Forge ADR-0228 D5: an alert raised or resolved in the run's
   // workspace, its arguments one JSON object in the message.
   | "alert_raise"
-  | "alert_resolve";
+  | "alert_resolve"
+  // AEGIS ADR-147 Update `run-without-a-tree-2026-12-31` W6: a heartbeat of
+  // an alert source, its arguments one JSON object in the message.
+  | "alert_heartbeat";
 
 /**
  * gRPC request for RunRepositoryAction. Maps directly to proto
